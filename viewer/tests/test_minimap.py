@@ -3,8 +3,8 @@ import unittest
 
 import numpy as np
 
-from minimap import view_footprint
-from native_viewer import Camera
+from viewer.minimap import view_footprint
+from viewer.native_viewer import Camera
 
 
 class MinimapTests(unittest.TestCase):

@@ -1,5 +1,6 @@
 """LAS class labels and a shared palette for the native renderer and legend."""
 from colorsys import hsv_to_rgb
+import re
 
 # LAS 1.4 R15 standard names, shortened for the legend. Codes 8 and 12
 # describe legacy classifications in point formats 0–5.
@@ -49,6 +50,28 @@ def make_palette():
 
 
 PALETTE = make_palette()
+
+
+def palette_with_overrides(colors):
+    """Return an opaque RGBA lookup table indexed by LAS class code."""
+    if not isinstance(colors, dict):
+        raise ValueError('class_colors must map class codes to quoted "#RRGGBB" values.')
+    palette = bytearray(PALETTE)
+    seen = set()
+    for key, color in colors.items():
+        if type(key) is int:
+            code = key
+        elif isinstance(key, str) and re.fullmatch(r'[0-9]{1,3}', key):
+            code = int(key)
+        else:
+            raise ValueError(f'Invalid class_colors code {key!r}. Use an integer from 0 to 255.')
+        if not 0 <= code <= 255 or code in seen:
+            raise ValueError(f'Class color code {code} must be unique and between 0 and 255.')
+        if not isinstance(color, str) or not re.fullmatch(r'#[0-9a-fA-F]{6}', color):
+            raise ValueError(f'Class {code} needs a quoted color in "#RRGGBB" format.')
+        palette[code*4:code*4+3] = bytes.fromhex(color[1:])
+        seen.add(code)
+    return bytes(palette)
 
 
 def class_label(code):

@@ -7,9 +7,8 @@ import struct
 import tempfile
 
 import numpy as np
-import pdal
 
-from las_header import header
+from .las_header import header
 
 HEADER_BYTES = 4096
 VERTEX = np.dtype([('xyz', '<f4', (3,)), ('intensity', '<u2'),
@@ -42,6 +41,8 @@ def prepare(path, cache_dir, progress=lambda count, total: None):
     origin = [(bounds[i] + bounds[i + 3]) / 2 for i in range(3)]
     info['origin'] = origin
     info['intensity_max'] = 1
+    import pdal
+
     pipeline = pdal.Pipeline(json.dumps([{'type': 'readers.las', 'filename': str(path)}]))
     count = 0
     with tempfile.NamedTemporaryFile(dir=cache_dir, prefix='.tile-', delete=False) as output:

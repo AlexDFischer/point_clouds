@@ -4,12 +4,31 @@ import unittest
 
 import numpy as np
 
-from coordinates import PointPicker
-from full_resolution import VERTEX
-from spatial_tiles import Blocks
+from viewer.coordinates import PointPicker, parse_wgs84
+from viewer.full_resolution import VERTEX
+from viewer.spatial_tiles import Blocks
 
 
 class PointPickerTests(unittest.TestCase):
+    def test_wgs84_input(self):
+        for text in ('32.125, -104.25', '32.125° -104.25°'):
+            self.assertEqual(parse_wgs84(text), (-104.25, 32.125))
+        for text in ('', '32', '0, 0, 1', '105, 45', '32, -181', 'nan, 0'):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                parse_wgs84(text)
+
+    def test_nearest_horizontal_return_uses_blocks_and_ignores_elevation(self):
+        points = np.zeros(4, dtype=VERTEX)
+        points['xyz'] = [(-40, -20, 0), (-30, -10, 0), (1, 0, 100), (0, 1.25, 0)]
+        groups = points['xyz'].reshape(2, 2, 3)
+        blocks = Blocks(np.array([0, 2, 4]), groups.min(axis=1), groups.max(axis=1))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'points.bin'
+            points.tofile(path)
+            picker = PointPicker(path, {'count': len(points)}, blocks, [0])
+            for xy, index in [((0, 0), 2), ((-35, -19), 0), ((0, 1), 3)]:
+                np.testing.assert_array_equal(picker.nearest_xy(xy), points['xyz'][index])
+
     def test_frontmost_hover_and_nearest_center_with_hidden_classes(self):
         points = np.zeros(5, dtype=VERTEX)
         points['xyz'] = [(0, 0, .3), (.006, 0, -.3), (.1, 0, 0),
@@ -34,9 +53,13 @@ class PointPickerTests(unittest.TestCase):
             # When the closest class is hidden, the closest remaining class wins.
             np.testing.assert_allclose(pick(pixel=(87, 14), hidden={255}), points['xyz'][2])
             self.assertIsNone(pick(hidden={1, 2, 255}, center=True))
+            self.assertEqual(picker.select(camera, (100, 100), (50, 50), set(), 10), 0)
+            self.assertEqual(picker.select(camera, (100, 100), (50, 50), {1}, 10), 1)
+            self.assertIsNone(picker.select(camera, (100, 100), (43, 43), set(), 9))
+            self.assertEqual(picker.select(camera, (100, 100), (43, 43), set(), 10), 0)
 
     def test_perspective_picker_uses_depth_and_excludes_points_behind_camera(self):
-        from native_viewer import Camera
+        from viewer.native_viewer import Camera
 
         points = np.zeros(3, dtype=VERTEX)
         # Both first returns project to the same cursor. The last is behind the eye.
@@ -52,9 +75,36 @@ class PointPickerTests(unittest.TestCase):
             picker = PointPicker(path, {'count': len(points)}, blocks, [0])
             picked = picker.pick(camera.matrix(1), (200, 200), (115, 100), set(), 1)
             np.testing.assert_allclose(picked, points['xyz'][1])
+            self.assertEqual(picker.select(camera.matrix(1), (200, 200), (115, 100), set(), 10), 1)
+
+    def test_center_prefers_nearest_vantage_within_circle(self):
+        from viewer.native_viewer import Camera
+
+        camera = Camera({'bounds': [-50, -50, 0, 50, 50, 120]}, 1)
+        camera.fit(1, top=True)
+        camera.position[:] = [0, 0, 100]
+        points = np.zeros(6, dtype=VERTEX)
+        points['xyz'] = [(0, 0, 0), (4, 0, 50), (2.4, 2.4, 70),
+                         (8.9, 0, 60), (0, 0, 120), (0, 0, 50.01)]
+        points['classification'] = [1, 2, 2, 2, 1, 3]
+        groups = points['xyz'].reshape(3, 2, 3)
+        blocks = Blocks(np.array([0, 2, 4, 6]), groups.min(axis=1), groups.max(axis=1))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'points.bin'
+            points.tofile(path)
+            picker = PointPicker(path, {'count': len(points)}, blocks, [1, 2, 3])
+
+            def center(radius, hidden):
+                return picker.pick_center(camera.matrix(1), (200, 200), hidden, camera.vantage(), radius)
+
+            np.testing.assert_array_equal(center(10, {3}), points['xyz'][1])
+            np.testing.assert_array_equal(center(10, set()), points['xyz'][5])
+            np.testing.assert_array_equal(center(12, {3}), points['xyz'][2])
+            np.testing.assert_array_equal(center(3, {1, 3}), points['xyz'][1])
+            self.assertIsNone(center(10, {1, 2, 3}))
 
     def test_indexed_fallback_matches_exhaustive_screen_distance(self):
-        from native_viewer import Camera
+        from viewer.native_viewer import Camera
 
         rng = np.random.default_rng(30)
         points = np.zeros(900, dtype=VERTEX)

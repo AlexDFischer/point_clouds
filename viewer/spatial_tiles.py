@@ -1,12 +1,13 @@
 """Group a full-resolution tile into contiguous GPU ranges for view culling."""
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import tempfile
 
 import numpy as np
 
-from full_resolution import CHUNK_POINTS, HEADER_BYTES, VERTEX
-from minimap import clip_planes
+from .full_resolution import CHUNK_POINTS, HEADER_BYTES, VERTEX
+from .minimap import clip_planes
 
 GRID = 32
 
@@ -17,56 +18,79 @@ def block_ids(xyz, low, spacing):
     return cells[:, 1] * GRID + cells[:, 0]
 
 
+def source_rows_path(vertices):
+    return vertices.with_suffix('.rows')
+
+
+def source_row_dtype(total):
+    return np.dtype('<u4' if total <= 2**32 else '<u8')
+
+
 def prepare_spatial(source, info, progress=lambda count, total: None):
-    """Build an atomic spatial cache. The index is published after the vertex file."""
+    """Build a spatial cache with a source record number for each reordered vertex."""
     destination = source.with_suffix('.grid-v1.bin')
     index = source.with_suffix('.grid-v1.npz')
     total = info['count']
-    if index.exists() and destination.exists() and destination.stat().st_size == total * VERTEX.itemsize:
+    rows = source_rows_path(destination)
+    row_dtype = source_row_dtype(total)
+    reuse = index.exists() and destination.exists() and destination.stat().st_size == total * VERTEX.itemsize
+    if reuse:
         with np.load(index, allow_pickle=False) as saved:
-            return destination, Blocks(saved['offsets'], saved['low'], saved['high']), True
+            offsets, low, high = saved['offsets'], saved['low'], saved['high']
+        if rows.exists() and rows.stat().st_size == total * row_dtype.itemsize:
+            return destination, Blocks(offsets, low, high), True
 
     points = np.memmap(source, mode='r', offset=HEADER_BYTES, dtype=VERTEX, shape=(total,))
     local_low = np.subtract(info['bounds'][:3], info['origin'])
     local_high = np.subtract(info['bounds'][3:], info['origin'])
     spacing = np.maximum((local_high[:2] - local_low[:2]) / GRID, 1e-9)
-    counts = np.zeros(GRID * GRID, dtype=np.int64)
-    for start in range(0, total, CHUNK_POINTS):
-        ids = block_ids(points['xyz'][start:start+CHUNK_POINTS], local_low[:2], spacing)
-        counts += np.bincount(ids, minlength=len(counts))
-        progress(start + len(ids), 2 * total)
-
-    offsets = np.r_[0, counts.cumsum()]
+    if not reuse:
+        counts = np.zeros(GRID * GRID, dtype=np.int64)
+        for start in range(0, total, CHUNK_POINTS):
+            ids = block_ids(points['xyz'][start:start+CHUNK_POINTS], local_low[:2], spacing)
+            counts += np.bincount(ids, minlength=len(counts))
+            progress(start + len(ids), 2 * total)
+        offsets = np.r_[0, counts.cumsum()]
+        low = np.full((len(counts), 3), np.inf, dtype=np.float32)
+        high = np.full_like(low, -np.inf)
     cursor = offsets[:-1].copy()
-    low = np.full((len(counts), 3), np.inf, dtype=np.float32)
-    high = np.full_like(low, -np.inf)
     with tempfile.TemporaryDirectory(dir=source.parent, prefix='.grid-') as work:
         vertices = Path(work) / 'vertices'
         staged_index = Path(work) / 'index.npz'
-        with vertices.open('wb') as file:
-            file.truncate(total * VERTEX.itemsize)
+        staged_rows = Path(work) / 'rows'
+        with staged_rows.open('wb') as row_file, (nullcontext() if reuse else vertices.open('wb')) as file:
+            row_file.truncate(total * row_dtype.itemsize)
+            if file is not None:
+                file.truncate(total * VERTEX.itemsize)
             for start in range(0, total, CHUNK_POINTS):
                 chunk = points[start:start+CHUNK_POINTS]
                 ids = block_ids(chunk['xyz'], local_low[:2], spacing)
                 order = np.argsort(ids, kind='stable')
-                ordered = chunk[order]
+                original_rows = (order + start).astype(row_dtype)
                 sorted_ids = ids[order]
                 starts = np.r_[0, np.flatnonzero(np.diff(sorted_ids)) + 1]
                 ends = np.r_[starts[1:], len(chunk)]
                 cells = sorted_ids[starts]
-                low[cells] = np.minimum(low[cells], np.minimum.reduceat(ordered['xyz'], starts, axis=0))
-                high[cells] = np.maximum(high[cells], np.maximum.reduceat(ordered['xyz'], starts, axis=0))
+                if file is not None:
+                    ordered = chunk[order]
+                    low[cells] = np.minimum(low[cells], np.minimum.reduceat(ordered['xyz'], starts, axis=0))
+                    high[cells] = np.maximum(high[cells], np.maximum.reduceat(ordered['xyz'], starts, axis=0))
                 for cell, first, end in zip(cells, starts, ends):
-                    file.seek(int(cursor[cell]) * VERTEX.itemsize)
-                    file.write(memoryview(ordered[first:end]).cast('B'))
+                    if file is not None:
+                        file.seek(int(cursor[cell]) * VERTEX.itemsize)
+                        file.write(memoryview(ordered[first:end]).cast('B'))
+                    row_file.seek(int(cursor[cell]) * row_dtype.itemsize)
+                    row_file.write(memoryview(original_rows[first:end]).cast('B'))
                     cursor[cell] += end - first
-                progress(total + start + len(chunk), 2 * total)
+                progress(start + len(chunk) + (0 if reuse else total), total if reuse else 2 * total)
         if not np.array_equal(cursor, offsets[1:]):
             raise RuntimeError('Spatial cache did not account for every point')
-        np.savez(staged_index, offsets=offsets, low=low, high=high)
-        os.replace(vertices, destination)
-        os.replace(staged_index, index)
-    return destination, Blocks(offsets, low, high), False
+        if not reuse:
+            np.savez(staged_index, offsets=offsets, low=low, high=high)
+            os.replace(vertices, destination)
+            os.replace(staged_index, index)
+        os.replace(staged_rows, rows)
+    return destination, Blocks(offsets, low, high), reuse
 
 
 class Blocks:
@@ -78,6 +102,12 @@ class Blocks:
         low, high = low[occupied].astype(float), high[occupied].astype(float)
         self.centers = (low + high) / 2
         self.radii = (high - low) / 2
+
+    def nearest_xy_ranges(self, xy):
+        delta = np.maximum(np.abs(self.centers[:, :2] - xy) - self.radii[:, :2], 0)
+        limits = np.sum(delta**2, axis=1)
+        for block in np.argsort(limits, kind='stable'):
+            yield limits[block], int(self.starts[block]), int(self.ends[block] - self.starts[block])
 
     def visible_blocks(self, camera):
         planes = clip_planes(camera)

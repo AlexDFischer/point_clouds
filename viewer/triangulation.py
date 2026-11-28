@@ -1,0 +1,220 @@
+"""Cache a gap-filtered XY Delaunay mesh indexed into the viewer's vertices."""
+import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+import tempfile
+
+import numpy as np
+
+from .full_resolution import VERTEX
+from .spatial_tiles import GRID, block_ids
+from .viewer_config import mesh_settings
+
+FACE = np.dtype(('<u4', 3))
+
+
+def available_cores():
+    return getattr(os, 'process_cpu_count', os.cpu_count)() or 1
+
+
+def block_results(build_block, workers):
+    cells = iter(range(GRID * GRID))
+    if workers == 1:
+        yield from map(build_block, cells)
+        return
+
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        # Limit buffered results while keeping writes in the original block order.
+        pending = deque(pool.submit(build_block, next(cells))
+                        for _ in range(min(workers * 2, GRID * GRID)))
+        while pending:
+            result = pending.popleft().result()
+            cell = next(cells, None)
+            if cell is not None:
+                pending.append(pool.submit(build_block, cell))
+            yield result
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
+def mesh_path(vertices, settings):
+    key = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:16]
+    return vertices.with_suffix(f'.mesh-v2-{key}.bin')
+
+
+def cached_mesh(faces):
+    try:
+        with np.load(faces.with_suffix('.npz'), allow_pickle=False) as index:
+            offsets, low, high = index['offsets'], index['low'], index['high']
+        count = int(offsets[-1])
+        if count * FACE.itemsize == faces.stat().st_size:
+            return count, offsets, low, high
+    except (OSError, ValueError, KeyError, IndexError):
+        pass
+    return None
+
+
+def build_mesh(vertices, info, settings, progress=lambda count, total: None, *, workers=1):
+    if workers < 1:
+        raise ValueError('Select at least one triangulation worker.')
+    faces = mesh_path(vertices, settings)
+    cached = cached_mesh(faces)
+    if cached is not None:
+        return faces, cached[0]
+    try:
+        from scipy.spatial import Delaunay, QhullError, cKDTree
+    except ImportError as error:
+        raise RuntimeError('Building a triangulation requires SciPy in the viewer Python environment.') from error
+
+    index_path = faces.with_suffix('.npz')
+    with np.load(vertices.with_suffix('.npz'), allow_pickle=False) as index:
+        offsets, low, high = index['offsets'], index['low'], index['high']
+    points = np.memmap(vertices, mode='r', dtype=VERTEX, shape=(info['count'],))['xyz']
+    origin = np.asarray(info['origin'])
+    grid_low = np.asarray(info['bounds'][:2]) - origin[:2]
+    grid_high = np.asarray(info['bounds'][3:5]) - origin[:2]
+    grid_spacing = np.maximum((grid_high - grid_low) / GRID, 1e-9)
+    max_edge = settings['max_edge_length']
+    # An accepted circumcircle and every bounded spacing query fit inside this halo.
+    halo = 2 * max_edge
+    jitter = 1e-10 * max(1., float(np.max(grid_high - grid_low)))
+    occupied = offsets[1:] > offsets[:-1]
+    face_offsets = np.zeros(GRID * GRID + 1, dtype=np.int64)
+    face_low = np.full((GRID * GRID, 3), np.inf, dtype=np.float32)
+    face_high = np.full_like(face_low, -np.inf)
+
+    def build_block(cell):
+        base = grid_low + grid_spacing * (cell % GRID, cell // GRID)
+        lower, upper = base - halo - jitter, base + grid_spacing + halo + jitter
+        neighbors = np.flatnonzero(occupied & np.all(
+            (low[:, :2] <= upper) & (high[:, :2] >= lower), axis=1))
+        indices = []
+        for block in neighbors:
+            start, stop = offsets[block:block+2]
+            xy = points[start:stop, :2]
+            keep = np.all((xy >= lower) & (xy <= upper), axis=1)
+            indices.append(np.flatnonzero(keep) + start)
+        if not indices:
+            return None
+        ids = np.concatenate(indices)
+        xyz = points[ids].astype(np.float64)
+        triangles = chunk_triangles(xyz, ids, grid_low, grid_spacing, cell, settings,
+                                    jitter, Delaunay, QhullError, cKDTree)
+        if not len(triangles):
+            return None
+        used = xyz[triangles.ravel()]
+        return ids[triangles].astype('<u4'), used.min(axis=0), used.max(axis=0)
+
+    with tempfile.TemporaryDirectory(dir=vertices.parent, prefix='.mesh-') as folder:
+        staged_faces = Path(folder) / 'faces'
+        staged_index = Path(folder) / 'index.npz'
+        with staged_faces.open('wb') as output, closing(block_results(build_block, workers)) as blocks:
+            for cell, result in enumerate(blocks):
+                count = 0
+                if result is not None:
+                    triangles, face_low[cell], face_high[cell] = result
+                    triangles.tofile(output)
+                    count = len(triangles)
+                face_offsets[cell + 1] = face_offsets[cell] + count
+                progress(cell + 1, GRID * GRID)
+        np.savez(staged_index, offsets=face_offsets, low=face_low, high=face_high)
+        os.replace(staged_faces, faces)
+        os.replace(staged_index, index_path)
+    return faces, int(face_offsets[-1])
+
+
+def chunk_triangles(xyz, ids, grid_low, grid_spacing, cell, settings, jitter, delaunay, qhull_error, tree):
+    if len(xyz) < 3:
+        return ()
+    x, y, z = xyz.T
+    order = np.lexsort((ids, z, y, x))
+    ordered_xy = xyz[order, :2]
+    # A terrain mesh has one height per XY. Keep the lowest measured return at ties.
+    unique = order[np.r_[True, np.any(ordered_xy[1:] != ordered_xy[:-1], axis=1)]]
+    xy = xyz[unique, :2]
+    if len(xy) < 3:
+        return ()
+
+    # Use the same tiny perturbation for a vertex in every block to break cocircular ties.
+    keys = ids[unique].astype(np.uint64) + np.uint64(0x9e3779b97f4a7c15)
+    keys = (keys ^ (keys >> 30)) * np.uint64(0xbf58476d1ce4e5b9)
+    keys = (keys ^ (keys >> 27)) * np.uint64(0x94d049bb133111eb)
+    keys ^= keys >> 31
+    noise = np.column_stack((keys >> 32, keys % 2**32))
+    shifted = xy - xy[0] + jitter * (noise / 2**32 - .5)
+    try:
+        triangles = delaunay(shifted).simplices
+    except qhull_error:
+        if np.linalg.matrix_rank(xy - xy[0]) < 2:
+            return ()
+        raise
+    centroids = xy[triangles].mean(axis=1)
+    triangles = triangles[block_ids(centroids, grid_low, grid_spacing) == cell]
+    if not len(triangles):
+        return ()
+
+    max_edge = settings['max_edge_length']
+    ratio = settings['edge_spacing_ratio']
+    vertices = xyz[unique[triangles]]
+    edges = np.roll(vertices, -1, axis=1) - vertices
+    lengths_sq = np.sum(edges**2, axis=2)
+    area_twice = np.abs(edges[:, 0, 0] * edges[:, 1, 1] - edges[:, 0, 1] * edges[:, 1, 0])
+    # Circumradius in XY is abc / (2 * twice the triangle area).
+    circum_numerator = np.prod(np.sum(edges[:, :, :2]**2, axis=2), axis=1)
+    keep = ((area_twice > 0) & (circum_numerator <= (2 * max_edge * area_twice)**2)
+            & np.all(lengths_sq <= max_edge**2, axis=1))
+    triangles, lengths_sq = triangles[keep], lengths_sq[keep]
+    if not len(triangles):
+        return ()
+
+    # Query only as far as needed to determine whether an edge under the absolute cap passes.
+    limit = max_edge / ratio
+    neighbors = settings['spacing_neighbors']
+    # One-based ranks include the zero-distance query point at rank one.
+    ranks = [neighbors // 2 + 2] if neighbors % 2 else [neighbors // 2 + 1, neighbors // 2 + 2]
+    ranks = [min(rank, len(xy) + 1) for rank in ranks]
+    distances, _ = tree(xy).query(xy, k=ranks, distance_upper_bound=limit)
+    spacing = np.mean(np.minimum(distances, limit), axis=1)
+    scales = spacing[triangles]
+    edge_limits = ratio * np.minimum(scales, np.roll(scales, -1, axis=1))
+    return unique[triangles[np.all(lengths_sq <= edge_limits**2, axis=1)]]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('vertices', type=Path)
+    parser.add_argument('info')
+    parser.add_argument('settings')
+    parser.add_argument('--workers', type=int, default=1)
+    args = parser.parse_args()
+    if not 1 <= args.workers <= available_cores():
+        parser.error(f'--workers must be between 1 and {available_cores()}')
+
+    def stop(signum, frame):
+        raise InterruptedError('Triangulation cancelled.')
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        def progress(count, total):
+            if count % 16 == 0 or count == total:
+                print(json.dumps(dict(stage='Triangulating tile', count=count, total=total)), flush=True)
+
+        settings = mesh_settings({'triangulation': json.loads(args.settings)}, 'Triangulation')
+        faces, count = build_mesh(args.vertices, json.loads(args.info), settings, progress, workers=args.workers)
+        print(json.dumps(dict(faces=str(faces), count=count)), flush=True)
+    except Exception as error:
+        print(json.dumps(dict(error=str(error))), flush=True)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

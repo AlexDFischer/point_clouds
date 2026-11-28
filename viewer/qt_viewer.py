@@ -1,0 +1,1382 @@
+"""Qt window, controls, and event loop for the GPU point-cloud viewport."""
+from concurrent.futures import ThreadPoolExecutor
+from importlib.util import find_spec
+import json
+import math
+import os
+from pathlib import Path
+import sys
+from time import perf_counter
+
+import numpy as np
+
+if find_spec('PySide6'):
+    from PySide6.QtCore import QPointF, QProcess, QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
+    from PySide6.QtGui import (
+        QAction, QColor, QIcon, QKeySequence, QPainter, QPainterPath, QPalette,
+        QPen, QPixmap, QPolygonF, QSurfaceFormat,
+    )
+    from PySide6.QtOpenGLWidgets import QOpenGLWidget
+    from PySide6.QtWidgets import (
+        QApplication, QCheckBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
+        QLabel, QLineEdit, QMainWindow, QProgressBar, QPushButton, QScrollArea, QSpinBox, QSplitter,
+        QTableWidget, QTableWidgetItem,
+        QToolButton, QVBoxLayout, QWidget,
+    )
+elif find_spec('PyQt6'):
+    from PyQt6.QtCore import QPointF, QProcess, QRectF, QSignalBlocker, QSize, Qt, QTimer, pyqtSignal as Signal
+    from PyQt6.QtGui import (
+        QAction, QColor, QIcon, QKeySequence, QPainter, QPainterPath, QPalette,
+        QPen, QPixmap, QPolygonF, QSurfaceFormat,
+    )
+    from PyQt6.QtOpenGLWidgets import QOpenGLWidget
+    from PyQt6.QtWidgets import (
+        QApplication, QCheckBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
+        QLabel, QLineEdit, QMainWindow, QProgressBar, QPushButton, QScrollArea, QSpinBox, QSplitter,
+        QTableWidget, QTableWidgetItem,
+        QToolButton, QVBoxLayout, QWidget,
+    )
+else:
+    raise RuntimeError('Install PySide6 or PyQt6 to run the Qt viewer.')
+
+from .coordinates import PointPicker, TileCoordinates, parse_wgs84
+from .las_header import LAS_PATTERNS, point_cloud_path
+from .lidar_classes import class_label, format_share, palette_with_overrides
+from .minimap import overview_frame, view_footprint
+from .native_viewer import Camera, Renderer, REPO_DIR, SETTINGS_PATH, benchmark_tile, coordinate_rows
+from .spatial_tiles import Blocks, source_row_dtype, source_rows_path
+from .triangulation import available_cores, cached_mesh, mesh_path
+from .viewer_config import default_tile, mesh_settings, read_settings, sidebar_sections
+
+
+class ViewerSettings:
+    LOOK = ('look_left', 'look_right', 'look_up', 'look_down')
+    MOVEMENT = (
+        'forward', 'backward', 'horizontal_forward', 'horizontal_backward',
+        'strafe_left', 'strafe_right', 'rise', 'descend',
+    ) + LOOK
+    ACTIONS = MOVEMENT + ('fit_view', 'top_view', 'cycle_colors', 'ground_only',
+                          'cycle_point_size', 'open_file', 'close')
+    DEFAULT_SHORTCUTS = {
+        'copy_coordinate': 'Ctrl+C', 'jump_to_point': 'Ctrl+K', 'toggle_orbit': 'Ctrl+R', 'toggle_faces': 'Ctrl+F',
+    }
+    MODIFIER_KEYS = {
+        Qt.Key.Key_Shift: Qt.KeyboardModifier.ShiftModifier,
+        Qt.Key.Key_Control: Qt.KeyboardModifier.ControlModifier,
+        Qt.Key.Key_Alt: Qt.KeyboardModifier.AltModifier,
+        Qt.Key.Key_Meta: Qt.KeyboardModifier.MetaModifier,
+    }
+
+    def __init__(self, path, content=None):
+        if content is None:
+            content = read_settings(path)
+        settings = content.get('keys')
+        if not isinstance(settings, dict):
+            raise ValueError(f'{path.name} requires a keys mapping.')
+        missing = set(self.ACTIONS) - settings.keys()
+        unknown = settings.keys() - set(self.ACTIONS) - self.DEFAULT_SHORTCUTS.keys()
+        if missing or unknown:
+            details = []
+            if missing:
+                details.append(f'missing {", ".join(sorted(missing))}')
+            if unknown:
+                details.append(f'unknown {", ".join(sorted(map(str, unknown)))}')
+            raise ValueError(f'{path.name}: {"; ".join(details)}.')
+        self.shortcuts, self.by_chord = {}, {}
+        for action, text in {**self.DEFAULT_SHORTCUTS, **settings}.items():
+            if not isinstance(text, str):
+                raise ValueError(f'{path.name}: quote the key for {action}.')
+            shortcut = QKeySequence.fromString(text, QKeySequence.SequenceFormat.PortableText)
+            if (shortcut.count() != 1 or shortcut[0].key() in self.MODIFIER_KEYS
+                    or not shortcut.toString() or shortcut[0].key() == Qt.Key.Key_unknown):
+                raise ValueError(f'{path.name}: {action} needs one valid key or shortcut.')
+            chord = shortcut[0].toCombined()
+            if chord in self.by_chord:
+                raise ValueError(f'{path.name}: {action} and {self.by_chord[chord]} both use {text}.')
+            self.shortcuts[action] = shortcut
+            self.by_chord[chord] = action
+
+        try:
+            self.palette = palette_with_overrides(content.get('class_colors', {}))
+        except ValueError as error:
+            raise ValueError(f'{path.name}: {error}') from error
+        self.selection_radius = self.read_radius(content, path, 'selection_radius_px')
+        self.navigation_center_radius = self.read_radius(content, path, 'navigation_center_radius_px')
+        self.sidebar_sections = sidebar_sections(content, path)
+        self.mesh_settings = mesh_settings(content, path.name)
+
+    @staticmethod
+    def read_radius(content, path, key):
+        radius = content.get(key, 10)
+        if type(radius) not in (int, float) or not 0 < radius <= sys.float_info.max:
+            raise ValueError(f'{path.name}: {key} must be a finite positive number.')
+        return float(radius)
+
+    def label(self, *actions):
+        return ' / '.join(self.shortcuts[action].toString(QKeySequence.SequenceFormat.NativeText)
+                          for action in actions)
+
+
+class TileLoader(QProcess):
+    """Run a tile worker without blocking Qt and read its JSON messages."""
+    progress = Signal(str)
+    progress_counts = Signal(object, object)
+    ready = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, cache_dir, parent):
+        super().__init__(parent)
+        self.cache_dir = cache_dir
+        self.setWorkingDirectory(str(REPO_DIR))
+        self.result = None
+        self.failure = None
+        self.closing = False
+        self.readyReadStandardOutput.connect(self.read_messages)
+        self.finished.connect(self.finished_loading)
+        self.errorOccurred.connect(self.process_error)
+
+    def load(self, path, point_index=None, source_version=None):
+        python = os.environ.get('POINT_CLOUD_PDAL_PYTHON') or sys.executable
+        arguments = ['-m', 'viewer.tile_worker', str(path), str(self.cache_dir.resolve())]
+        if point_index is not None:
+            arguments += ['--point-index', str(point_index), '--source-version', source_version]
+        self.run_worker(python, arguments)
+
+    def run_worker(self, python, arguments):
+        self.result = self.failure = None
+        self.start(python, arguments)
+
+    def read_messages(self):
+        while self.canReadLine():
+            line = bytes(self.readLine()).strip()
+            if not line:
+                continue
+            try:
+                message = json.loads(line)
+                if 'error' in message:
+                    self.failure = message['error']
+                elif 'stage' in message:
+                    self.progress.emit(f'{message["stage"]} · {message["count"]:,} / {message["total"]:,}')
+                    self.progress_counts.emit(message['count'], message['total'])
+                else:
+                    self.result = message
+            except (ValueError, KeyError, TypeError):
+                self.failure = 'The tile worker returned invalid metadata.'
+
+    def finished_loading(self, code, exit_status):
+        self.read_messages()
+        if self.closing:
+            return
+        if code == 0 and not self.failure and self.result is not None:
+            self.ready.emit(self.result)
+        else:
+            details = bytes(self.readAllStandardError()).decode(errors='replace').strip()
+            self.failed.emit(self.failure or details or 'The worker stopped before returning a result.')
+
+    def process_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart and not self.closing:
+            self.failed.emit(self.errorString())
+
+    def stop(self):
+        self.closing = True
+        if self.state() != QProcess.ProcessState.NotRunning:
+            self.terminate()
+            if not self.waitForFinished(500):
+                self.kill()
+                self.waitForFinished(500)
+
+
+class TileOverview(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(144)
+        self.extents = self.matrix = self.eye = None
+
+    def set_view(self, camera, matrix):
+        self.extents, self.matrix, self.eye = camera.extents, matrix, camera.vantage()[:2].copy()
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        size = min(self.height() - 8, self.width() // 2)
+        painter.setPen(QColor('#a0b3bc'))
+        painter.drawText(4, 20, 'Up = +Y')
+        for y, label, color in [(45, 'Full tile', '#626d76'), (68, 'In view', '#4ade80'),
+                                (91, 'Vantage point', '#ffc85c')]:
+            painter.fillRect(4, y-10, 10, 10, QColor(color))
+            painter.setPen(self.palette().color(QPalette.ColorRole.WindowText))
+            painter.drawText(23, y, label)
+        if self.matrix is None:
+            return
+        map_x = self.width() - size - 4
+        center, scale = overview_frame(self.extents, self.eye, size)
+        factor = scale * size / 2
+
+        def project(x, y):
+            return QPointF(map_x + size/2 + (x-center[0])*factor,
+                           self.height()/2 - (y-center[1])*factor)
+
+        half_x, half_y = self.extents[:2] / 2
+        tile = QRectF(project(-half_x, half_y), project(half_x, -half_y))
+        painter.fillRect(tile, QColor('#626d76'))
+        footprint = view_footprint(self.matrix, self.extents)
+        if footprint:
+            painter.setPen(QPen(QColor('#b0ffbd'), 1))
+            painter.setBrush(QColor('#4ade80'))
+            painter.drawPolygon(QPolygonF([project(x, y) for x, y in footprint]))
+        marker = project(*self.eye)
+        painter.setPen(QPen(QColor('#111b22'), 1))
+        painter.setBrush(QColor('#ffc85c'))
+        painter.drawPolygon(QPolygonF([marker + QPointF(x, y)
+                                      for x, y in [(0, -5), (5, 0), (0, 5), (-5, 0)]]))
+
+
+def copy_icon(color):
+    pixmap = QPixmap(54, 54)
+    pixmap.setDevicePixelRatio(3)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QPen(color, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    back = QPainterPath(QPointF(5.5, 5.5))
+    back.lineTo(5.5, 3.5)
+    back.quadTo(5.5, 1.5, 7.5, 1.5)
+    back.lineTo(14.5, 1.5)
+    back.quadTo(16.5, 1.5, 16.5, 3.5)
+    back.lineTo(16.5, 10.5)
+    back.quadTo(16.5, 12.5, 14.5, 12.5)
+    back.lineTo(12.5, 12.5)
+    painter.drawPath(back)
+    painter.drawRoundedRect(QRectF(1.5, 5.5, 11, 11), 2, 2)
+    painter.end()
+    return QIcon(pixmap)
+
+
+class SidebarSection(QFrame):
+    def __init__(self, title):
+        super().__init__()
+        self.title = title
+        self.setObjectName('sidebarSection')
+        self.setStyleSheet('QFrame#sidebarSection { border: 1px solid palette(alternate-base); border-radius: 4px; }')
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 4, 8, 6)
+        layout.setSpacing(2)
+
+        heading = QHBoxLayout()
+        heading.setSpacing(4)
+        self.toggle = QToolButton()
+        self.toggle.setCheckable(True)
+        self.toggle.setAutoRaise(True)
+        self.toggle.setFixedSize(22, 22)
+        self.toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggle.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.toggle.toggled.connect(self.update_expansion)
+        heading.addWidget(self.toggle)
+        label = QLabel(title)
+        font = label.font()
+        font.setBold(True)
+        label.setFont(font)
+        heading.addWidget(label, 1)
+        layout.addLayout(heading)
+
+        self.body = QWidget()
+        layout.addWidget(self.body)
+        self.set_expanded(True)
+
+    def set_expanded(self, expanded):
+        self.toggle.setChecked(expanded)
+
+    def update_expansion(self, expanded):
+        self.body.setVisible(expanded)
+        self.toggle.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
+        action = 'Collapse' if expanded else 'Expand'
+        self.toggle.setToolTip(f'{action} {self.title}')
+        self.toggle.setAccessibleName(self.toggle.toolTip())
+
+
+class Sidebar(QScrollArea):
+    hidden_changed = Signal(object)
+    coordinate_copied = Signal(str)
+    jump_requested = Signal(str)
+
+    def __init__(self, keys):
+        super().__init__()
+        self.palette_rgba = keys.palette
+        self.setWidgetResizable(True)
+        self.setMinimumWidth(300)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        self.setWidget(body)
+
+        classes = SidebarSection('Classifications')
+        class_layout = QVBoxLayout(classes.body)
+        self.mode = 'Classification'
+        self.mode_label = QLabel(self.mode)
+        class_layout.addWidget(self.mode_label)
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(['Class', 'Points', '% of tile'])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.table.verticalHeader().hide()
+        self.table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.table.setFixedHeight(54)
+        self.table.itemChanged.connect(self.class_changed)
+        self.table.cellClicked.connect(self.class_clicked)
+        class_layout.addWidget(self.table)
+
+        overview = SidebarSection('Tile overview')
+        map_layout = QVBoxLayout(overview.body)
+        self.overview = TileOverview()
+        map_layout.addWidget(self.overview)
+
+        coordinates = SidebarSection('Coordinates')
+        self.coordinate_layout = QFormLayout(coordinates.body)
+        self.coordinate_names = [QLabel(name) for name in (
+            'Center point', 'Point elev.', 'Vantage', 'View azimuth', 'View inclination', 'Vantage elev.')]
+        self.coordinate_values = [QLabel('—') for _ in self.coordinate_names]
+        for name, value in zip(self.coordinate_names, self.coordinate_values):
+            value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            value.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.coordinate_layout.addRow(name, value)
+
+        self.jump_section = SidebarSection('Jump to point')
+        jump_layout = QVBoxLayout(self.jump_section.body)
+        jump_layout.addWidget(QLabel(f'WGS 84 latitude, longitude  ·  {keys.label("jump_to_point")}'))
+        self.jump_input = QLineEdit()
+        self.jump_input.setAccessibleName('Jump to WGS 84 coordinate')
+        self.jump_input.setPlaceholderText('32.0822, -104.6850')
+        self.jump_input.returnPressed.connect(self.submit_jump)
+        jump_layout.addWidget(self.jump_input)
+
+        self.selection = SidebarSection('Selected point')
+        selection_layout = QVBoxLayout(self.selection.body)
+        self.coordinate_row = QWidget()
+        coordinate_row_layout = QHBoxLayout(self.coordinate_row)
+        coordinate_row_layout.setContentsMargins(0, 0, 0, 0)
+        coordinate_row_layout.addWidget(QLabel('WGS 84'))
+        self.selected_coordinate = QLabel()
+        self.selected_coordinate.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.selected_coordinate.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        coordinate_row_layout.addWidget(self.selected_coordinate, 1)
+        self.copy_coordinate_action = QAction('Copy WGS 84 coordinate', self)
+        self.copy_coordinate_action.setIcon(copy_icon(self.palette().color(QPalette.ColorRole.ButtonText)))
+        self.copy_coordinate_action.setShortcut(keys.shortcuts['copy_coordinate'])
+        self.copy_coordinate_action.setAutoRepeat(False)
+        self.copy_coordinate_action.setEnabled(False)
+        self.copy_coordinate_action.triggered.connect(self.copy_coordinate)
+        self.copy_coordinate_button = QToolButton()
+        self.copy_coordinate_button.setDefaultAction(self.copy_coordinate_action)
+        self.copy_coordinate_button.setIconSize(QSize(18, 18))
+        self.copy_coordinate_button.setToolTip(f'Copy WGS 84 coordinate ({keys.label("copy_coordinate")})')
+        self.copy_coordinate_button.setAccessibleName('Copy WGS 84 coordinate')
+        self.copy_coordinate_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        coordinate_row_layout.addWidget(self.copy_coordinate_button)
+        selection_layout.addWidget(self.coordinate_row)
+        self.selection_status = QLabel()
+        self.selection_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.selection_status.setWordWrap(True)
+        selection_layout.addWidget(self.selection_status)
+        self.point_fields = QTableWidget(0, 2)
+        self.point_fields.setHorizontalHeaderLabels(['Field', 'Value'])
+        self.point_fields.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.point_fields.verticalHeader().hide()
+        self.point_fields.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.point_fields.setFixedHeight(238)
+        selection_layout.addWidget(self.point_fields)
+        self.selection.hide()
+
+        triangulation = SidebarSection('Triangulation')
+        mesh_layout = QVBoxLayout(triangulation.body)
+        mesh_options = QFormLayout()
+        self.mesh_cores = QSpinBox()
+        cores = available_cores()
+        self.mesh_cores.setRange(1, cores)
+        self.mesh_cores.setValue(min(4, cores))
+        self.mesh_cores.setToolTip('Number of CPU workers used for the next triangulation build')
+        mesh_options.addRow('Number of cores', self.mesh_cores)
+        mesh_layout.addLayout(mesh_options)
+        self.build_mesh_button = QPushButton('Build triangulation')
+        self.build_mesh_button.setEnabled(False)
+        self.build_mesh_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        mesh_layout.addWidget(self.build_mesh_button)
+        self.mesh_status = QLabel('Open a point cloud to build a triangulation.')
+        self.mesh_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.mesh_status.setWordWrap(True)
+        mesh_layout.addWidget(self.mesh_status)
+        self.mesh_progress = QProgressBar()
+        self.mesh_progress.hide()
+        mesh_layout.addWidget(self.mesh_progress)
+        mesh_layout.addWidget(QLabel(f'{keys.label("toggle_faces")}  ·  Points / faces'))
+
+        navigation = SidebarSection('Navigation')
+        control_layout = QFormLayout(navigation.body)
+        self.orbit_checkbox = QCheckBox(f'Orbit with arrow keys ({keys.label("toggle_orbit")})')
+        self.orbit_checkbox.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.orbit_checkbox.setToolTip('Rotate around the center point')
+        control_layout.addRow(self.orbit_checkbox)
+        for key, action in [
+            (keys.label('forward', 'backward') + ' or wheel', 'Forward / back along view'),
+            (keys.label('horizontal_forward', 'horizontal_backward'), 'Horizontal forward / back'),
+            (keys.label('strafe_left', 'strafe_right'), 'Strafe left / right'),
+            (keys.label('rise', 'descend'), 'Move up / down'),
+            (keys.label('look_left', 'look_right'), 'Look left / right'),
+            (keys.label('look_up', 'look_down'), 'Look up / down'),
+            ('Left drag / right drag', 'Look around / pan'),
+            ('Left click', 'Inspect a point'),
+            (keys.label('copy_coordinate'), 'Copy selected coordinate'),
+            (keys.label('fit_view', 'top_view'), 'Fit / top view'),
+            (keys.label('cycle_colors', 'ground_only'), 'Color / ground only'),
+            (keys.label('cycle_point_size'), 'Point size'),
+            (keys.label('open_file'), 'Open point cloud'),
+            (keys.label('close'), 'Close'),
+        ]:
+            control_layout.addRow(key, QLabel(action))
+        sections = {
+            'classifications': classes,
+            'tile_overview': overview,
+            'coordinates': coordinates,
+            'jump_to_point': self.jump_section,
+            'selected_point': self.selection,
+            'triangulation': triangulation,
+            'navigation': navigation,
+        }
+        for section, expanded in keys.sidebar_sections:
+            panel = sections[section]
+            panel.set_expanded(expanded)
+            layout.addWidget(panel)
+        layout.addStretch()
+        self.hidden, self.before_ground = set(), None
+
+    def set_classes(self, counts):
+        self.hidden, self.before_ground = set(), None
+        visible = np.flatnonzero(counts)
+        total = int(counts.sum())
+        with QSignalBlocker(self.table):
+            self.table.setRowCount(len(visible))
+            for row, code in enumerate(visible):
+                code, count = int(code), int(counts[code])
+                item = QTableWidgetItem(class_label(code))
+                item.setData(Qt.ItemDataRole.UserRole, code)
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Checked)
+                swatch = QPixmap(12, 12)
+                swatch.fill(QColor(*self.palette_rgba[4*code:4*code+3]))
+                item.setIcon(QIcon(swatch))
+                self.table.setItem(row, 0, item)
+                for column, text in [(1, f'{count:,}'), (2, format_share(count, total))]:
+                    metric = QTableWidgetItem(text)
+                    metric.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                    metric.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    self.table.setItem(row, column, metric)
+        self.table.setFixedHeight(30 + 30 * min(visible.size, 5))
+        self.set_mode(self.mode)
+
+    def set_mode(self, mode):
+        self.mode = mode
+        suffix = ' · Ground only' if self.before_ground is not None else ''
+        self.mode_label.setText(mode + suffix)
+
+    def class_clicked(self, row, column):
+        if column != 0:
+            item = self.table.item(row, 0)
+            item.setCheckState(Qt.CheckState.Unchecked if item.checkState() == Qt.CheckState.Checked
+                               else Qt.CheckState.Checked)
+
+    def class_changed(self, item):
+        if item.column() != 0:
+            return
+        code = item.data(Qt.ItemDataRole.UserRole)
+        if item.checkState() == Qt.CheckState.Checked:
+            self.hidden.discard(code)
+        else:
+            self.hidden.add(code)
+        self.before_ground = None
+        self.set_mode(self.mode)
+        self.hidden_changed.emit(frozenset(self.hidden))
+
+    def toggle_ground(self):
+        if self.before_ground is None:
+            self.before_ground = self.hidden
+            self.hidden = {self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+                           for row in range(self.table.rowCount())} - {2}
+        else:
+            self.hidden, self.before_ground = self.before_ground, None
+        with QSignalBlocker(self.table):
+            for row in range(self.table.rowCount()):
+                item = self.table.item(row, 0)
+                hidden = item.data(Qt.ItemDataRole.UserRole) in self.hidden
+                item.setCheckState(Qt.CheckState.Unchecked if hidden else Qt.CheckState.Checked)
+        self.set_mode(self.mode)
+        self.hidden_changed.emit(frozenset(self.hidden))
+
+    def show_coordinates(self, rows):
+        for (name, value), name_label, value_label in zip(rows, self.coordinate_names, self.coordinate_values):
+            if name_label.text() != name:
+                name_label.setText(name)
+            if value_label.text() != value:
+                value_label.setText(value)
+
+    def copy_coordinate(self):
+        coordinate = self.selected_coordinate.text()
+        QApplication.clipboard().setText(coordinate)
+        self.coordinate_copied.emit(coordinate)
+
+    def focus_jump(self):
+        self.jump_section.set_expanded(True)
+        self.jump_input.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.jump_input.selectAll()
+        self.ensureWidgetVisible(self.jump_input)
+
+    def submit_jump(self):
+        coordinate = self.jump_input.text().strip()
+        self.jump_input.clear()
+        if coordinate:
+            self.jump_requested.emit(coordinate)
+
+    def show_selection(self, message=None, fields=(), coordinate=None):
+        self.selection.setVisible(message is not None)
+        self.coordinate_row.setVisible(bool(fields))
+        self.selected_coordinate.setText(coordinate or 'Unavailable')
+        self.copy_coordinate_action.setEnabled(coordinate is not None)
+        if coordinate is None:
+            self.copy_coordinate_button.unsetCursor()
+        else:
+            self.copy_coordinate_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.selection_status.setText(message or '')
+        self.point_fields.setVisible(bool(fields))
+        self.point_fields.setRowCount(len(fields))
+        for row, (name, value) in enumerate(fields):
+            for column, text in enumerate((name, str(value))):
+                item = QTableWidgetItem(text)
+                item.setToolTip(text)
+                self.point_fields.setItem(row, column, item)
+        if message is not None:
+            self.point_fields.scrollToTop()
+            self.widget().layout().activate()
+            self.ensureWidgetVisible(self.selection, 0, 8)
+
+
+class TerrainViewport(QOpenGLWidget):
+    view_changed = Signal()
+    tile_ready = Signal(object, object)
+    load_failed = Signal(str)
+    color_changed = Signal(str)
+    ground_requested = Signal()
+    benchmark_finished = Signal(int)
+    point_clicked = Signal(object)
+    mesh_failed = Signal(str)
+
+    def __init__(self, keys, benchmark_frames=None):
+        super().__init__()
+        self.keys = keys
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMouseTracking(True)
+        self.renderer = self.camera = self.tile = self.pending = None
+        self.mesh = None
+        self.show_faces = False
+        self.held = {}
+        self.orbit_enabled = False
+        self.orbit_pivot = None
+        self.pointer = self.drag_origin = None
+        self.left_press = self.selected_vertex = None
+        self.mode, self.point_size = 1, 1
+        self.hidden = self.applied_hidden = frozenset()
+        self.benchmark_frames = benchmark_frames
+        self.frame_timer = QTimer(self, interval=8)
+        self.frame_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.frame_timer.timeout.connect(self.move)
+        self.last_move = 0.
+
+    def initializeGL(self):
+        try:
+            context = self.context()
+            if context.isOpenGLES():
+                raise RuntimeError('The viewer needs a desktop OpenGL context.')
+            self.renderer = Renderer(lambda name: int(context.getProcAddress(name) or 0),
+                                     palette=self.keys.palette)
+            context.aboutToBeDestroyed.connect(self.cleanup_gl)
+            print('OpenGL renderer:', self.renderer.GetString(0x1f01).decode(), flush=True)
+            if self.tile is not None and self.pending is None:
+                self.pending = self.tile
+        except (RuntimeError, TypeError) as error:
+            self.load_failed.emit(str(error))
+            if self.benchmark_frames:
+                self.benchmark_finished.emit(1)
+
+    def cleanup_gl(self):
+        if self.renderer is not None:
+            self.makeCurrent()
+            self.renderer.close()
+            self.renderer = None
+            self.doneCurrent()
+
+    def pixel_size(self):
+        dpr = self.devicePixelRatioF()
+        return max(1, round(self.width()*dpr)), max(1, round(self.height()*dpr))
+
+    def pixel_radius(self, logical_radius, size):
+        ratio = self.devicePixelRatioF()
+        return min(logical_radius, math.hypot(*size) / ratio) * ratio
+
+    def view_matrix(self):
+        width, height = self.pixel_size()
+        return self.camera.matrix(width/height)
+
+    @property
+    def pick_hidden(self):
+        return frozenset() if self.show_faces else self.hidden
+
+    def set_faces(self, enabled):
+        previous_hidden = self.pick_hidden
+        self.show_faces = enabled
+        if self.pick_hidden != previous_hidden:
+            self.camera.center_point = None
+            self.orbit_pivot = None
+        self.change_view()
+
+    def schedule_tile(self, payload):
+        self.pending = payload
+        self.update()
+
+    def paintGL(self):
+        if self.renderer is None:
+            return
+        width, height = self.pixel_size()
+        if self.pending is not None:
+            payload, self.pending = self.pending, None
+            vertices, info, blocks = payload['vertices'], payload['info'], payload['blocks']
+            try:
+                if self.benchmark_frames:
+                    benchmark_tile(self.renderer, width, height, vertices, info, blocks, self.benchmark_frames)
+                    self.benchmark_finished.emit(0)
+                    return
+
+                recovering_context = payload is self.tile
+                self.renderer.upload(vertices, info, blocks, count_classes=True)
+                if not recovering_context:
+                    self.camera = Camera(info, width/height)
+                    self.orbit_pivot = None
+                    self.tile = payload
+                    self.hidden = frozenset()
+                    self.selected_vertex = None
+                    self.mesh = None
+                    self.show_faces = False
+                    self.tile_ready.emit(payload, self.renderer.class_counts)
+                self.renderer.set_hidden_classes(self.hidden)
+                self.applied_hidden = self.hidden
+            except (ValueError, OSError, RuntimeError) as error:
+                self.load_failed.emit(str(error))
+                if self.benchmark_frames:
+                    self.benchmark_finished.emit(1)
+                    return
+
+        if self.hidden != self.applied_hidden:
+            self.renderer.set_hidden_classes(self.hidden)
+            self.applied_hidden = self.hidden
+        if self.show_faces and not self.renderer.mesh_buffer.value:
+            try:
+                self.renderer.upload_mesh(*self.mesh)
+            except (OSError, ValueError, RuntimeError) as error:
+                self.set_faces(False)
+                self.mesh_failed.emit(str(error))
+        matrix = self.view_matrix() if self.camera is not None else None
+        self.renderer.draw(width, height, matrix, self.mode, self.point_size,
+                           self.selected_vertex, self.devicePixelRatioF(), faces=self.show_faces)
+
+    def resizeGL(self, width, height):
+        self.view_changed.emit()
+
+    def change_view(self):
+        self.view_changed.emit()
+        self.update()
+
+    def set_hidden(self, hidden):
+        self.hidden = hidden
+        if self.camera is not None and not self.show_faces:
+            self.camera.center_point = None
+            self.orbit_pivot = None
+        self.change_view()
+
+    def set_orbit(self, enabled):
+        self.orbit_enabled = enabled
+        self.orbit_pivot = None
+
+    def keyPressEvent(self, event):
+        chord = event.keyCombination().toCombined()
+        action = self.keys.by_chord.get(chord)
+        if action in self.keys.MOVEMENT:
+            if not event.isAutoRepeat() and self.camera is not None:
+                if action in self.keys.LOOK and not any(
+                        held_action in self.keys.LOOK for held_action, _ in self.held.values()):
+                    self.orbit_pivot = None
+                self.held[event.key()] = (action, event.modifiers())
+                if not self.frame_timer.isActive():
+                    self.last_move = perf_counter() - .008
+                    self.move()
+                    self.frame_timer.start()
+            event.accept()
+            return
+        if self.camera is None or event.isAutoRepeat():
+            super().keyPressEvent(event)
+            return
+        if action in ('fit_view', 'top_view'):
+            width, height = self.pixel_size()
+            self.camera.fit(width/height, top=(action == 'top_view'))
+            self.orbit_pivot = None
+        elif action == 'cycle_colors':
+            self.mode = (self.mode + 1) % 3
+            self.color_changed.emit(('Elevation', 'Classification', 'Intensity')[self.mode])
+        elif action == 'ground_only':
+            self.ground_requested.emit()
+            event.accept()
+            return
+        elif action == 'cycle_point_size':
+            self.point_size = self.point_size % 3 + 1
+        else:
+            super().keyPressEvent(event)
+            return
+        self.change_view()
+        event.accept()
+
+    def keyReleaseEvent(self, event):
+        key = event.key()
+        if key in self.held:
+            if not event.isAutoRepeat():
+                del self.held[key]
+                if not self.held:
+                    self.frame_timer.stop()
+            event.accept()
+            return
+        modifier = self.keys.MODIFIER_KEYS.get(key)
+        if modifier is not None:
+            self.held = {key: binding for key, binding in self.held.items() if not binding[1] & modifier}
+            if not self.held:
+                self.frame_timer.stop()
+        super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event):
+        self.held.clear()
+        self.frame_timer.stop()
+        super().focusOutEvent(event)
+
+    def move(self):
+        if self.camera is None:
+            return
+        now = perf_counter()
+        elapsed = min(now - self.last_move, .35)
+        self.last_move = now
+        held = {action for action, _ in self.held.values()}
+
+        def direction(positive, negative):
+            return (positive in held) - (negative in held)
+
+        yaw, pitch = direction('look_left', 'look_right'), direction('look_down', 'look_up')
+        if self.orbit_enabled and (yaw or pitch) and self.orbit_pivot is None:
+            center = self.camera.center_point
+            if center is not None:
+                # The background pick can lag a move. Discard a return that left the view.
+                clip = np.r_[center, 1] @ self.view_matrix()
+                if clip[3] > 0 and np.max(np.abs(clip[:3])) <= clip[3]:
+                    self.orbit_pivot = center
+        changed = self.camera.navigate(
+            direction('forward', 'backward'), direction('strafe_right', 'strafe_left'),
+            yaw, pitch, elapsed,
+            horizontal=direction('horizontal_forward', 'horizontal_backward'),
+            vertical=direction('rise', 'descend'),
+            pivot=self.orbit_pivot,
+        )
+        if changed:
+            self.change_view()
+
+    def mousePressEvent(self, event):
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+        self.drag_origin = event.position()
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.left_press = self.drag_origin
+        else:
+            self.left_press = None
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        position = event.position()
+        self.pointer = position if self.rect().contains(position.toPoint()) else None
+        if self.camera is not None and self.drag_origin is not None:
+            delta = position - self.drag_origin
+            buttons = event.buttons()
+            if buttons & Qt.MouseButton.LeftButton:
+                if self.left_press is not None:
+                    delta = position - self.left_press
+                    if delta.manhattanLength() < QApplication.startDragDistance():
+                        event.accept()
+                        return
+                    self.left_press = None
+                self.camera.rotate(-delta.x() * .006, delta.y() * .006)
+                self.change_view()
+            elif buttons & (Qt.MouseButton.RightButton | Qt.MouseButton.MiddleButton):
+                self.camera.pan(delta.x(), delta.y(), max(1, self.width()))
+                self.change_view()
+        self.drag_origin = position if event.buttons() else None
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        position = event.position()
+        if (event.button() == Qt.MouseButton.LeftButton and self.left_press is not None
+                and (position - self.left_press).manhattanLength() < QApplication.startDragDistance()
+                and 0 <= position.x() < self.width() and 0 <= position.y() < self.height()):
+            self.point_clicked.emit(position)
+        self.left_press = None
+        self.drag_origin = None
+        event.accept()
+
+    def leaveEvent(self, event):
+        self.pointer = None
+        super().leaveEvent(event)
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y() / 120
+        if self.camera is not None and delta:
+            delta = max(-50., min(50., delta))
+            direction = 1 if delta > 0 else -1
+            remaining = abs(delta)
+            while remaining > 0:
+                step = min(1., remaining)
+                self.camera.navigate(direction, 0, 0, 0, .12 * step)
+                remaining -= step
+            self.change_view()
+        event.accept()
+
+
+class TerrainWindow(QMainWindow):
+    def __init__(self, args, keys):
+        super().__init__()
+        self.setWindowTitle('Terrain')
+        self.viewport = TerrainViewport(keys, args.benchmark)
+        self.sidebar = None
+        self.toast = None
+        self.georef = self.picker = self.future = self.request = self.picked = None
+        self.hover_kind = None
+        self.center_future = self.center_request = None
+        self.jump_future = None
+        self.click_id = self.click_request = self.click_future = None
+        self.details_pending = self.details_request = None
+        self.pick_worker = None
+        self.loader = TileLoader(args.cache_dir, self)
+        self.details_loader = TileLoader(args.cache_dir, self)
+        self.mesh_loader = TileLoader(args.cache_dir, self)
+        self.mesh_job_tile = None
+        self.details_loader.ready.connect(self.show_point_details)
+        self.details_loader.failed.connect(self.point_details_failed)
+        self.directory = args.tile.parent if args.tile.parent.is_dir() else REPO_DIR
+        self.loading = False
+        self.open_action = QAction('&Open…', self)
+        self.open_action.setShortcut(keys.shortcuts['open_file'])
+        self.open_action.triggered.connect(self.choose_file)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setMaximumWidth(120)
+        self.progress.hide()
+
+        if args.benchmark:
+            self.setCentralWidget(self.viewport)
+            self.viewport.setFixedSize(1280, 800)
+            self.viewport.benchmark_finished.connect(QApplication.instance().exit,
+                                                     Qt.ConnectionType.QueuedConnection)
+        else:
+            self.menuBar().addMenu('&File').addAction(self.open_action)
+            close_action = QAction(self)
+            close_action.setShortcut(keys.shortcuts['close'])
+            close_action.triggered.connect(self.close)
+            self.addAction(close_action)
+
+            self.sidebar = Sidebar(keys)
+            self.addAction(self.sidebar.copy_coordinate_action)
+            faces_action = QAction('Switch points / faces', self)
+            faces_action.setShortcut(keys.shortcuts['toggle_faces'])
+            faces_action.setAutoRepeat(False)
+            faces_action.triggered.connect(self.toggle_faces)
+            self.addAction(faces_action)
+            self.sidebar.build_mesh_button.clicked.connect(self.build_triangulation)
+            self.mesh_loader.progress_counts.connect(self.update_mesh_progress)
+            self.mesh_loader.ready.connect(self.mesh_ready)
+            self.mesh_loader.failed.connect(self.mesh_failed)
+            self.viewport.mesh_failed.connect(self.mesh_upload_failed)
+            orbit_action = QAction('Orbit with arrow keys', self)
+            orbit_action.setShortcut(keys.shortcuts['toggle_orbit'])
+            orbit_action.setAutoRepeat(False)
+            orbit_action.triggered.connect(self.sidebar.orbit_checkbox.toggle)
+            self.addAction(orbit_action)
+            self.sidebar.orbit_checkbox.toggled.connect(self.viewport.set_orbit)
+            jump_action = QAction('Jump to point', self)
+            jump_action.setShortcut(keys.shortcuts['jump_to_point'])
+            jump_action.triggered.connect(self.sidebar.focus_jump)
+            self.addAction(jump_action)
+            self.sidebar.jump_requested.connect(self.jump_to_point)
+            self.sidebar.coordinate_copied.connect(lambda coordinate: self.show_toast(f'Copied "{coordinate}"'))
+            self.toast = QLabel(self)
+            self.toast.setTextFormat(Qt.TextFormat.PlainText)
+            self.toast.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            self.toast.setStyleSheet(
+                'background: palette(window); color: palette(window-text); '
+                'border: 1px solid palette(highlight); border-radius: 6px; padding: 5px 10px;'
+            )
+            self.toast.hide()
+            self.toast_timer = QTimer(self, singleShot=True, interval=1500)
+            self.toast_timer.timeout.connect(self.toast.hide)
+            splitter = QSplitter(Qt.Orientation.Horizontal)
+            splitter.setOpaqueResize(False)
+            splitter.setChildrenCollapsible(False)
+            splitter.setHandleWidth(6)
+            splitter.setStyleSheet("""
+                QSplitter::handle { background: palette(alternate-base); }
+                QSplitter::handle:hover { background: palette(highlight); }
+            """)
+            self.viewport.setMinimumWidth(240)
+            splitter.addWidget(self.viewport)
+            splitter.addWidget(self.sidebar)
+            splitter.handle(1).setCursor(Qt.CursorShape.SizeHorCursor)
+            splitter.setStretchFactor(0, 1)
+            splitter.setStretchFactor(1, 0)
+            self.setCentralWidget(splitter)
+            self.setMinimumSize(640, 420)
+            self.resize(1280, 800)
+            splitter.setSizes([self.width() - 348 - splitter.handleWidth(), 348])
+            self.statusBar().addPermanentWidget(self.progress)
+            self.viewport.tile_ready.connect(self.show_tile)
+            self.viewport.point_clicked.connect(self.select_point)
+            self.viewport.view_changed.connect(self.refresh_view)
+            self.viewport.color_changed.connect(self.sidebar.set_mode)
+            self.viewport.ground_requested.connect(self.sidebar.toggle_ground)
+            self.sidebar.hidden_changed.connect(self.viewport.set_hidden)
+            self.pick_worker = ThreadPoolExecutor(max_workers=3)
+            self.pick_timer = QTimer(self, interval=80)
+            self.pick_timer.timeout.connect(self.update_pick)
+
+        self.loader.progress.connect(self.load_progress)
+        self.loader.ready.connect(self.prepared)
+        self.loader.failed.connect(self.load_failed)
+        self.viewport.load_failed.connect(self.load_failed)
+        QTimer.singleShot(0, lambda: self.open_file(args.tile))
+        QTimer.singleShot(1500, self.check_context)
+
+    def show_toast(self, message):
+        self.toast.setText(message)
+        self.toast.adjustSize()
+        self.position_toast()
+        self.toast.show()
+        self.toast.raise_()
+        self.toast_timer.start()
+
+    def position_toast(self):
+        area = self.centralWidget().geometry()
+        self.toast.move(area.left() + (area.width() - self.toast.width()) // 2,
+                        area.bottom() - self.toast.height() - 12)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.toast is not None and self.toast.isVisible():
+            self.position_toast()
+
+    def check_context(self):
+        if not self.viewport.isValid():
+            self.load_failed('Qt could not create a desktop OpenGL context.')
+
+    def choose_file(self):
+        name, _ = QFileDialog.getOpenFileName(
+            self, 'Open point cloud', str(self.directory), f'LiDAR point clouds ({LAS_PATTERNS})')
+        if name:
+            self.open_file(Path(name))
+        self.viewport.setFocus()
+
+    def open_file(self, path):
+        if self.loading:
+            return
+        try:
+            path = point_cloud_path(path)
+        except (OSError, ValueError) as error:
+            self.load_failed(str(error))
+            return
+        self.directory = path.parent
+        self.loading = True
+        self.open_action.setEnabled(False)
+        self.load_progress(f'Opening {path.name}…')
+        self.loader.load(path)
+
+    def load_progress(self, message):
+        if self.sidebar is not None:
+            self.statusBar().showMessage(message)
+            self.progress.show()
+
+    def prepared(self, payload):
+        try:
+            vertices = Path(payload['vertices'])
+            with np.load(vertices.with_suffix('.npz'), allow_pickle=False) as index:
+                payload['blocks'] = Blocks(index['offsets'], index['low'], index['high'])
+            payload['vertices'] = vertices
+            if self.sidebar is not None:
+                total = payload['info']['count']
+                payload['source_rows'] = np.memmap(
+                    source_rows_path(vertices), mode='r', dtype=source_row_dtype(total), shape=(total,))
+        except (OSError, KeyError, ValueError) as error:
+            self.load_failed(str(error))
+            return
+        self.load_progress('Uploading points to the GPU…')
+        self.viewport.schedule_tile(payload)
+
+    def load_failed(self, message):
+        self.loading = False
+        self.open_action.setEnabled(True)
+        self.progress.hide()
+        print(f'Terrain: {message}', file=sys.stderr, flush=True)
+        if self.sidebar is not None:
+            self.statusBar().showMessage(message)
+        else:
+            QApplication.instance().exit(1)
+
+    def show_tile(self, payload, counts):
+        info = payload['info']
+        if self.georef is not None:
+            self.georef.close()
+        self.georef = TileCoordinates(info, payload['srs'])
+        self.picker = PointPicker(payload['vertices'], info, payload['blocks'], np.flatnonzero(counts))
+        for future in (self.future, self.center_future, self.click_future, self.jump_future):
+            if future is not None:
+                future.cancel()
+        self.future = self.request = self.picked = self.hover_kind = None
+        self.center_future = self.center_request = None
+        self.jump_future = None
+        self.click_id = self.click_request = self.click_future = self.details_pending = None
+        self.sidebar.show_selection()
+        self.sidebar.set_classes(counts)
+        if self.mesh_job_tile is not None:
+            self.mesh_loader.terminate()
+        self.load_cached_mesh()
+        self.update_mesh_panel()
+        self.setWindowTitle(f'Terrain — {info["name"]} — {info["count"]:,} points')
+        self.statusBar().showMessage(f'{info["count"]:,} points')
+        self.loading = False
+        self.open_action.setEnabled(True)
+        self.progress.hide()
+        self.viewport.setFocus()
+        self.pick_timer.start()
+        self.refresh_view()
+
+    def load_cached_mesh(self):
+        view = self.viewport
+        path = mesh_path(view.tile['vertices'], view.keys.mesh_settings)
+        cached = cached_mesh(path)
+        if cached is not None:
+            count, offsets, low, high = cached
+            view.mesh = path, count, Blocks(offsets, low, high)
+
+    def update_mesh_panel(self):
+        view = self.viewport
+        busy = self.mesh_job_tile is not None
+        count = view.mesh[1] if view.mesh is not None else None
+        button = self.sidebar.build_mesh_button
+        enabled = view.tile is not None and not busy and count != 0
+        label = 'Build triangulation'
+        if busy:
+            label = 'Building triangulation…'
+            status = 'Starting mesh worker…'
+        elif count:
+            label = 'Show points' if view.show_faces else 'Show faces'
+            status = (f'Showing {count:,} triangles' if view.show_faces
+                      else f'Triangulation ready · {count:,} triangles')
+        elif count == 0:
+            status = 'No triangles passed the gap filters.'
+        elif view.tile is None:
+            status = 'Open a point cloud to build a triangulation.'
+        else:
+            status = ''
+        button.setText(label)
+        button.setEnabled(enabled)
+        if enabled:
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            button.unsetCursor()
+        self.sidebar.mesh_status.setText(status)
+        self.sidebar.mesh_cores.setEnabled(not busy)
+        self.sidebar.mesh_progress.setVisible(busy)
+        if busy:
+            self.sidebar.mesh_progress.setRange(0, 0)
+
+    def update_mesh_progress(self, done, total):
+        if self.mesh_job_tile is self.viewport.tile:
+            self.sidebar.mesh_status.setText(f'Triangulating tile · {done:,} / {total:,} blocks')
+            self.sidebar.mesh_progress.setRange(0, total)
+            self.sidebar.mesh_progress.setValue(done)
+
+    def build_triangulation(self):
+        view = self.viewport
+        if view.mesh is not None:
+            self.toggle_faces()
+            return
+        if view.tile is None or self.mesh_job_tile is not None:
+            return
+        self.mesh_job_tile = view.tile
+        self.update_mesh_panel()
+        self.mesh_loader.run_worker(sys.executable, [
+            '-m', 'viewer.triangulation', str(view.tile['vertices']),
+            json.dumps(view.tile['info']), json.dumps(view.keys.mesh_settings),
+            '--workers', str(self.sidebar.mesh_cores.value()),
+        ])
+
+    def mesh_ready(self, _payload):
+        job, self.mesh_job_tile = self.mesh_job_tile, None
+        if job is self.viewport.tile:
+            self.load_cached_mesh()
+        self.update_mesh_panel()
+        if job is self.viewport.tile and self.viewport.mesh is None:
+            self.sidebar.mesh_status.setText('The triangulation cache could not be read.')
+
+    def mesh_failed(self, message):
+        job, self.mesh_job_tile = self.mesh_job_tile, None
+        self.update_mesh_panel()
+        if job is self.viewport.tile:
+            self.sidebar.mesh_status.setText(message)
+            self.show_toast('Could not build the triangulation. See the sidebar for details.')
+
+    def mesh_upload_failed(self, message):
+        self.update_mesh_panel()
+        self.sidebar.mesh_status.setText(message)
+        self.show_toast('Could not display the triangulation.')
+
+    def toggle_faces(self):
+        view = self.viewport
+        if view.mesh is None:
+            if self.mesh_job_tile is not None and self.mesh_job_tile is view.tile:
+                self.show_toast('Triangulation is still building.')
+            else:
+                self.show_toast('Build a triangulation for this tile first.')
+        elif not view.mesh[1]:
+            self.show_toast('No triangles passed the gap filters.')
+        else:
+            view.set_faces(not view.show_faces)
+            self.update_mesh_panel()
+
+    def refresh_view(self):
+        if self.georef is None:
+            return
+        view = self.viewport
+        self.sidebar.overview.set_view(view.camera, view.view_matrix())
+        self.show_coordinates()
+
+    def show_coordinates(self):
+        view = self.viewport
+        is_center = view.pointer is None
+        point = view.camera.center_point if is_center else self.picked
+        rows = coordinate_rows(view.camera, self.georef, point, is_center, view.camera.vantage())
+        self.sidebar.show_coordinates(rows)
+
+    def jump_to_point(self, text):
+        if self.jump_future is not None:
+            self.jump_future.cancel()
+            self.jump_future = None
+        try:
+            lon, lat = parse_wgs84(text)
+        except ValueError as error:
+            self.show_toast(str(error))
+            return
+        if self.picker is None:
+            self.show_toast('Open a point cloud before jumping.')
+            return
+        if self.georef.transform is None:
+            self.show_toast(self.georef.error or 'Tile has no usable horizontal CRS.')
+            return
+        xy = self.georef.local_xy(lon, lat)
+        view = self.viewport
+        bounds = view.tile['info']['bounds']
+        origin = self.georef.origin[:2]
+        if xy is None or np.any(xy < bounds[:2] - origin) or np.any(xy > bounds[3:5] - origin):
+            self.show_toast('Point is outside the point cloud.')
+            return
+
+        picker = self.picker
+        eye = view.camera.vantage().copy()
+        size, matrix, hidden = view.pixel_size(), view.view_matrix(), view.pick_hidden
+        radius = view.pixel_radius(view.keys.navigation_center_radius, size)
+        fallback_distance = max(float(np.linalg.norm(eye)), 2 * view.camera.near)
+
+        def find_destination():
+            target = picker.nearest_xy(xy)
+            center = picker.pick_center(matrix, size, hidden, eye, radius)
+            distance = fallback_distance if center is None else float(np.linalg.norm(eye - center))
+            return target, distance
+
+        self.jump_future = self.pick_worker.submit(find_destination)
+
+    def update_jump(self):
+        if self.jump_future is None or not self.jump_future.done():
+            return
+        target, distance = self.jump_future.result()
+        self.jump_future = None
+        view = self.viewport
+        view.camera.jump_to(target, distance)
+        view.orbit_pivot = None
+        for future in (self.future, self.center_future):
+            if future is not None:
+                future.cancel()
+        self.future = self.request = self.picked = None
+        self.center_future = self.center_request = None
+        view.setFocus()
+        view.change_view()
+
+    def select_point(self, position):
+        if self.picker is None:
+            return
+        view = self.viewport
+        dpr = view.devicePixelRatioF()
+        size = view.pixel_size()
+        radius = view.pixel_radius(view.keys.selection_radius, size)
+        pixel = (position.x() * dpr + .5, position.y() * dpr + .5)
+        self.click_id = object()
+        self.click_request = (view.view_matrix(), size, pixel, view.pick_hidden, radius)
+        self.details_pending = None
+        view.selected_vertex = None
+        view.update()
+        self.sidebar.show_selection('Finding the nearest point…')
+        self.update_selection()
+
+    def update_selection(self):
+        view = self.viewport
+        if self.click_future is not None and self.click_future.done():
+            if self.click_future_id is self.click_id:
+                vertex = self.click_future.result()
+                if vertex is None or self.picker.points['classification'][vertex] in view.pick_hidden:
+                    self.sidebar.show_selection(f'No visible point within {view.keys.selection_radius:g} px.')
+                else:
+                    view.selected_vertex = vertex
+                    view.update()
+                    row = int(view.tile['source_rows'][vertex])
+                    self.details_pending = self.click_id, row
+                    self.sidebar.show_selection('Reading the selected point…')
+            self.click_future = None
+        if self.click_future is None and self.click_request is not None:
+            self.click_future_id = self.click_id
+            self.click_future = self.pick_worker.submit(self.picker.select, *self.click_request)
+            self.click_request = None
+        if self.details_request is None and self.details_pending is not None:
+            self.details_request, self.details_pending = self.details_pending, None
+            _, row = self.details_request
+            self.details_loader.load(view.tile['path'], row, view.tile['source_version'])
+
+    def show_point_details(self, payload):
+        click_id, row = self.details_request
+        self.details_request = None
+        if click_id is not self.click_id:
+            return
+        fields = payload['fields']
+        xyz = np.array([fields[axis] for axis in ('X', 'Y', 'Z')]) - self.georef.origin
+        lonlat = self.georef.lonlat(xyz)
+        coordinate = None
+        if lonlat is not None:
+            lon, lat = lonlat
+            coordinate = f'{lat:.7f}, {lon:.7f}'
+        code = fields['Classification']
+        entries = [('Classification', class_label(code)),
+                   ('Elevation', self.georef.elevation(xyz))]
+        for name, value in fields.items():
+            if name == 'Classification':
+                continue
+            entries.append((name, value))
+            if name == 'GpsTime':
+                entries.append(('Date and time (UTC)', payload['gps_time_utc']))
+        self.sidebar.show_selection(f'Source record {row:,} (zero-based)', entries, coordinate)
+
+    def point_details_failed(self, message):
+        click_id, _ = self.details_request
+        self.details_request = None
+        if click_id is self.click_id:
+            self.sidebar.show_selection(f'Could not read point details. {message}')
+
+    def update_pick(self):
+        self.update_jump()
+        self.update_selection()
+        view = self.viewport
+        size = view.pixel_size()
+        pointer = view.pointer
+        hidden = view.pick_hidden
+        kind = (pointer is None, hidden)
+        matrix = view.view_matrix()
+        view_key = (matrix.tobytes(), size, hidden, view.camera.fit_count)
+        changed = self.hover_kind != kind
+        if changed:
+            self.hover_kind = kind
+            self.picked = None
+
+        # Always sample the center for navigation. The center readout can
+        # also use that result, so moving the cursor cannot change speed.
+        if self.center_future is not None and self.center_future.done():
+            if self.center_request[2:] == view_key[2:]:
+                view.camera.center_point = self.center_future.result()
+                changed |= pointer is None
+            self.center_future = None
+        if self.center_future is None and view_key != self.center_request:
+            self.center_request = view_key
+            radius = view.pixel_radius(view.keys.navigation_center_radius, size)
+            self.center_future = self.pick_worker.submit(
+                self.picker.pick_center, matrix, size, hidden, view.camera.vantage().copy(), radius)
+
+        if self.future is not None and self.future.done():
+            if pointer is not None and self.request[2:4] == view_key[2:]:
+                self.picked = self.future.result()
+                changed = True
+            self.future = None
+        if pointer is None and self.future is None:
+            self.request = None
+        if pointer is not None and self.future is None:
+            dpr = view.devicePixelRatioF()
+            pixel = (pointer.x()*dpr+.5, pointer.y()*dpr+.5)
+            request = (*view_key, pixel, view.point_size)
+            if request != self.request:
+                self.request = request
+                self.future = self.pick_worker.submit(
+                    self.picker.pick, matrix, size, pixel, hidden, view.point_size)
+        if changed:
+            self.show_coordinates()
+
+    def closeEvent(self, event):
+        self.loader.stop()
+        self.details_loader.stop()
+        self.mesh_loader.stop()
+        if self.pick_worker is not None:
+            self.pick_timer.stop()
+            self.pick_worker.shutdown(wait=False, cancel_futures=True)
+        if self.georef is not None:
+            self.georef.close()
+        self.viewport.cleanup_gl()
+        super().closeEvent(event)
+
+
+def run_qt(args):
+    content = read_settings(SETTINGS_PATH)
+    if args.tile is None:
+        args.tile = default_tile(content, SETTINGS_PATH)
+    keys = ViewerSettings(SETTINGS_PATH, content)
+    format = QSurfaceFormat()
+    format.setRenderableType(QSurfaceFormat.RenderableType.OpenGL)
+    format.setVersion(2, 1)
+    format.setDepthBufferSize(24)
+    format.setSwapInterval(0 if args.benchmark else 1)
+    QSurfaceFormat.setDefaultFormat(format)
+    app = QApplication([sys.argv[0]])
+    app.setApplicationName('Terrain')
+    app.setStyle('Fusion')
+    palette = app.palette()
+    for role, color in {
+        QPalette.ColorRole.Window: '#16232b', QPalette.ColorRole.Base: '#111b22',
+        QPalette.ColorRole.AlternateBase: '#202e37', QPalette.ColorRole.Button: '#24343c',
+        QPalette.ColorRole.WindowText: '#dce9e7', QPalette.ColorRole.Text: '#dce9e7',
+        QPalette.ColorRole.ButtonText: '#dce9e7', QPalette.ColorRole.Highlight: '#328466',
+        QPalette.ColorRole.HighlightedText: '#ffffff',
+    }.items():
+        palette.setColor(role, QColor(color))
+    app.setPalette(palette)
+    window = TerrainWindow(args, keys)
+    window.show()
+    code = app.exec()
+    window.close()
+    return code

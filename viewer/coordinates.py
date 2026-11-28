@@ -1,15 +1,24 @@
 """Pick a displayed LiDAR return and read georeferenced camera coordinates."""
 import ctypes as C
 from ctypes.util import find_library
-import json
 import math
 from pathlib import Path
 import sys
 
 import numpy as np
-import pdal
 
-from full_resolution import VERTEX
+from .full_resolution import VERTEX
+
+
+def parse_wgs84(text):
+    parts = text.split(',') if ',' in text else text.split()
+    try:
+        lat, lon = (float(part.strip().removesuffix('°')) for part in parts)
+    except ValueError:
+        raise ValueError('Enter a WGS 84 coordinate as latitude, longitude.') from None
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        raise ValueError('Latitude must be within ±90° and longitude within ±180°.')
+    return lon, lat
 
 
 class ProjCoordinate(C.Structure):
@@ -18,16 +27,13 @@ class ProjCoordinate(C.Structure):
 
 
 class TileCoordinates:
-    def __init__(self, source, info):
+    def __init__(self, info, srs):
         self.origin = np.array(info['origin'], dtype=float)
         self.transform = None
         self.context = None
         self.error = None
         self.vertical = 'source Z'
         try:
-            srs = pdal.Pipeline(json.dumps([{
-                'type': 'readers.las', 'filename': str(source)
-            }])).quickinfo['readers.las']['srs']
             horizontal = srs.get('horizontal')
             if not horizontal:
                 self.error = 'Tile has no horizontal CRS'
@@ -88,6 +94,13 @@ class TileCoordinates:
             return result.x, result.y
         return None
 
+    def local_xy(self, lon, lat):
+        if self.transform:
+            result = self.proj.proj_trans(self.transform, -1, ProjCoordinate(lon, lat, 0, 0))
+            if math.isfinite(result.x) and math.isfinite(result.y):
+                return np.array([result.x, result.y]) - self.origin[:2]
+        return None
+
     def location(self, xyz):
         lonlat = self.lonlat(xyz)
         if lonlat is None:
@@ -120,6 +133,22 @@ class PointPicker:
         self.blocks = blocks
         self.classes = frozenset(classes)
 
+    def nearest_xy(self, xy):
+        best_distance = np.inf
+        nearest = None
+        for limit, start, count in self.blocks.nearest_xy_ranges(xy):
+            if limit > best_distance:
+                break
+            for offset in range(start, start + count, 250_000):
+                xyz = self.points['xyz'][offset:min(offset + 250_000, start + count)]
+                dx, dy = (xyz[:, :2] - xy).T
+                distances = dx**2 + dy**2
+                best = distances.argmin()
+                if distances[best] < best_distance:
+                    best_distance = distances[best]
+                    nearest = xyz[best].astype(float)
+        return nearest
+
     def pick(self, matrix, size, pixel, hidden, point_size, center=False):
         if self.classes <= hidden:
             return None
@@ -144,12 +173,40 @@ class PointPicker:
         ranges = self.blocks.nearest_screen_ranges(matrix, size, pixel)
         return self.pick_ranges(matrix, size, pixel, hidden_mask, ranges)
 
-    def pick_ranges(self, matrix, size, pixel, hidden_mask, ranges, radius=None):
+    def select(self, matrix, size, pixel, hidden, radius):
+        if self.classes <= hidden:
+            return None
+        hidden_mask = np.zeros(256, dtype=bool)
+        hidden_mask[list(hidden)] = True
+        ranges = self.blocks.nearest_screen_ranges(matrix, size, pixel)
+        return self.pick_ranges(matrix, size, pixel, hidden_mask, ranges, circle_radius=radius)
+
+    def pick_center(self, matrix, size, hidden, eye, radius):
+        if self.classes <= hidden:
+            return None
+        width, height = size
+        pixel = width / 2, height / 2
+        hidden_mask = np.zeros(256, dtype=bool)
+        hidden_mask[list(hidden)] = True
+        narrowed = matrix.copy()
+        box_radius = max(.5, radius)
+        narrowed[:, :2] *= (width / (2 * box_radius), height / (2 * box_radius))
+        nearby = ((0, start, count) for start, count in self.blocks.visible_ranges(narrowed))
+        point = self.pick_ranges(matrix, size, pixel, hidden_mask, nearby, circle_radius=radius, eye=eye)
+        if point is not None:
+            return point
+        ranges = self.blocks.nearest_screen_ranges(matrix, size, pixel)
+        return self.pick_ranges(matrix, size, pixel, hidden_mask, ranges)
+
+    def pick_ranges(self, matrix, size, pixel, hidden_mask, ranges, radius=None, *, circle_radius=None, eye=None):
         width, height = size
         x, y = pixel
         best = None
+        circle_limit = None if circle_radius is None else circle_radius**2
         for limit, start, count in ranges:
-            if radius is None and best is not None and limit > best[0][0]:
+            if circle_limit is not None and limit > circle_limit:
+                break
+            if radius is None and eye is None and best is not None and limit > best[0][0]:
                 break
             for offset in range(start, start + count, 250_000):
                 records = self.points[offset:min(offset + 250_000, start + count)]
@@ -163,12 +220,17 @@ class PointPicker:
                 dx, dy = px - x, py - y
                 if radius is not None:
                     keep &= (np.abs(dx) <= radius) & (np.abs(dy) <= radius)
+                if circle_limit is not None:
+                    keep &= dx**2 + dy**2 <= circle_limit
                 selected = xyz[keep]
                 if not len(selected):
                     continue
                 depth = (selected @ matrix[:3, 2] + matrix[3, 2]) / w[keep]
                 distance = dx[keep]**2 + dy[keep]**2
-                primary, secondary = (distance, depth) if radius is None else (depth, distance)
+                if eye is not None:
+                    primary, secondary = np.sum((selected - eye)**2, axis=1), distance
+                else:
+                    primary, secondary = (distance, depth) if radius is None else (depth, distance)
                 primary[np.abs(depth) > 1] = np.inf
                 nearest = primary.min()
                 if not np.isfinite(nearest):
@@ -177,5 +239,7 @@ class PointPicker:
                 index = ties[np.argmin(secondary[ties])]
                 rank = primary[index], secondary[index]
                 if best is None or rank < best[0]:
-                    best = rank, selected[index].astype(float)
+                    result = (offset + int(np.flatnonzero(keep)[index]) if circle_radius is not None and eye is None
+                              else selected[index].astype(float))
+                    best = rank, result
         return None if best is None else best[1]

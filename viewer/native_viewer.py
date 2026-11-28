@@ -1,0 +1,561 @@
+"""Full-resolution OpenGL renderer, camera, and native viewer entry point."""
+import argparse
+import ctypes as C
+from ctypes.util import find_library
+import math
+import os
+from pathlib import Path
+import resource
+import sys
+from time import perf_counter
+
+import numpy as np
+
+from .full_resolution import VERTEX, prepare
+from .spatial_tiles import prepare_spatial
+from .lidar_classes import PALETTE
+from .las_header import point_cloud_path
+from .viewer_config import headless_default_tile
+
+VIEWER_DIR = Path(__file__).resolve().parent
+REPO_DIR = VIEWER_DIR.parent
+SETTINGS_PATH = VIEWER_DIR / 'settings.yaml'
+
+# Only the SDL functions needed to create a window, context, and handle input.
+def init_sdl(hidden):
+    library = find_library('SDL2-2.0')
+    if not library:
+        raise RuntimeError('SDL2 runtime library is required')
+    sdl = C.CDLL(library)
+    for name, result, args in [
+        ('Init', C.c_int, [C.c_uint]),
+        ('GetError', C.c_char_p, []),
+        ('GL_SetAttribute', C.c_int, [C.c_int, C.c_int]),
+        ('CreateWindow', C.c_void_p, [C.c_char_p, C.c_int, C.c_int, C.c_int, C.c_int, C.c_uint]),
+        ('GL_CreateContext', C.c_void_p, [C.c_void_p]),
+        ('GL_GetProcAddress', C.c_void_p, [C.c_char_p]),
+        ('GL_GetDrawableSize', None, [C.c_void_p, C.c_void_p, C.c_void_p]),
+        ('GL_SetSwapInterval', C.c_int, [C.c_int]),
+        ('GL_SwapWindow', None, [C.c_void_p]),
+        ('GL_DeleteContext', None, [C.c_void_p]),
+        ('DestroyWindow', None, [C.c_void_p]),
+        ('Quit', None, []),
+    ]:
+        fn = getattr(sdl, 'SDL_' + name)
+        fn.restype, fn.argtypes = result, args
+    if sdl.SDL_Init(0x20):
+        raise RuntimeError(sdl.SDL_GetError().decode())
+    # Double buffer, 24-bit depth buffer, desktop OpenGL 2.1 or newer.
+    for attribute, value in [(5, 1), (6, 24), (17, 2), (18, 1)]:
+        sdl.SDL_GL_SetAttribute(attribute, value)
+    window = sdl.SDL_CreateWindow(b'Terrain | Full resolution', 0x2fff0000, 0x2fff0000,
+                                  1280, 800, 0x02 | 0x20 | (0x08 if hidden else 0))
+    context = sdl.SDL_GL_CreateContext(window) if window else None
+    if not context:
+        error = sdl.SDL_GetError().decode()
+        sdl.SDL_Quit()
+        raise RuntimeError(error)
+    sdl.SDL_GL_SetSwapInterval(int(not hidden))
+    return sdl, window, context
+
+
+VERTEX_SHADER = b'''#version 120
+attribute vec3 xyz;
+attribute float intensity;
+attribute float classification;
+uniform mat4 camera;
+uniform vec2 elevation;
+uniform float intensityMax;
+uniform int mode;
+uniform int filterClasses;
+uniform sampler2D classPalette;
+varying vec3 color;
+
+void main() {
+    gl_Position = camera * vec4(xyz, 1.0);
+    vec4 entry;
+    if (mode == 1 || filterClasses != 0)
+        entry = texture2D(classPalette, vec2((classification + 0.5) / 256.0, 0.5));
+    if (filterClasses != 0 && entry.a < 0.5) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
+    float t = clamp((xyz.z - elevation.x) / max(elevation.y - elevation.x, 0.001), 0.0, 1.0);
+    color = mix(vec3(0.18, 0.36, 0.52), vec3(1.0, 0.86, 0.62), t);
+    if (mode == 1)
+        color = entry.rgb;
+    if (mode == 2)
+        color = vec3(0.2 + 0.8 * sqrt(clamp(intensity / intensityMax, 0.0, 1.0)));
+    if (mode == 3)
+        color = vec3(0.035, 0.06, 0.085);
+    if (mode == 4)
+        color = vec3(1.0, 0.86, 0.2);
+}
+'''
+FRAGMENT_SHADER = b'''#version 120
+varying vec3 color;
+void main() { gl_FragColor = vec4(color, 1.0); }
+'''
+MESH_VERTEX_SHADER = b'''#version 120
+attribute vec3 xyz;
+uniform mat4 camera;
+varying vec3 position;
+void main() {
+    position = xyz;
+    gl_Position = camera * vec4(xyz, 1.0);
+}
+'''
+MESH_FRAGMENT_SHADER = b'''#version 120
+varying vec3 position;
+void main() {
+    vec3 normal = normalize(cross(dFdx(position), dFdy(position)));
+    if (normal.z < 0.0)
+        normal = -normal;
+    float shade = 0.32 + 0.68 * max(0.0, dot(normal, normalize(vec3(-0.45, 0.55, 0.75))));
+    gl_FragColor = vec4(shade * vec3(0.88, 0.84, 0.75), 1.0);
+}
+'''
+
+
+class Renderer:
+    def __init__(self, lookup, palette=PALETTE):
+        self.palette_rgba = palette
+        u, i, f, p, s = C.c_uint, C.c_int, C.c_float, C.c_void_p, C.c_char_p
+        for name, result, args in [
+            ('GetString', s, [u]), ('GetError', u, []), ('Finish', None, []),
+            ('CreateShader', u, [u]), ('ShaderSource', None, [u, i, p, p]),
+            ('CompileShader', None, [u]), ('GetShaderiv', None, [u, u, p]),
+            ('GetShaderInfoLog', None, [u, i, p, p]), ('DeleteShader', None, [u]),
+            ('CreateProgram', u, []), ('DeleteProgram', None, [u]), ('AttachShader', None, [u, u]), ('LinkProgram', None, [u]),
+            ('GetProgramiv', None, [u, u, p]), ('GetProgramInfoLog', None, [u, i, p, p]),
+            ('UseProgram', None, [u]), ('GetAttribLocation', i, [u,s]),
+            ('GetUniformLocation', i, [u,s]), ('Uniform1i', None, [i,i]),
+            ('BindAttribLocation', None, [u, u, s]),
+            ('Uniform1f', None, [i,f]), ('Uniform2f', None, [i,f,f]),
+            ('UniformMatrix4fv', None, [i,i,C.c_ubyte,p]),
+            ('GenBuffers', None, [i,p]), ('DeleteBuffers', None, [i,p]), ('BindBuffer', None, [u,u]),
+            ('BufferData', None, [u,C.c_ssize_t,p,u]),
+            ('BufferSubData', None, [u,C.c_ssize_t,C.c_ssize_t,p]),
+            ('EnableVertexAttribArray', None, [u]),
+            ('VertexAttribPointer', None, [u,i,u,C.c_ubyte,i,p]),
+            ('Viewport', None, [i,i,i,i]), ('ClearColor', None, [f,f,f,f]),
+            ('Clear', None, [u]), ('Enable', None, [u]), ('Disable', None, [u]),
+            ('DrawArrays', None, [u,i,i]),
+            ('DrawElements', None, [u,i,u,p]),
+            ('GenTextures', None, [i,p]), ('DeleteTextures', None, [i,p]),
+            ('ActiveTexture', None, [u]), ('BindTexture', None, [u,u]), ('TexParameteri', None, [u,u,i]),
+            ('TexImage2D', None, [u,i,i,i,i,i,u,u,p]),
+            ('TexSubImage2D', None, [u,i,i,i,i,i,u,u,p]),
+            ('PointSize', None, [f]), ('ReadPixels', None, [i,i,i,i,u,u,p]),
+        ]:
+            address = lookup(('gl' + name).encode())
+            if not address:
+                raise RuntimeError(f'OpenGL function gl{name} unavailable')
+            setattr(self, name, C.CFUNCTYPE(result, *args)(address))
+
+        program = self.compile_program(VERTEX_SHADER, FRAGMENT_SHADER)
+        self.program = program
+        self.UseProgram(program)
+        self.uniforms = {key: self.GetUniformLocation(program, key.encode()) for key in
+                         ('camera', 'elevation', 'intensityMax', 'mode', 'filterClasses', 'classPalette')}
+        self.attributes = [(self.GetAttribLocation(program, name), size, kind, offset)
+                           for name, size, kind, offset in
+                           [(b'xyz', 3, 0x1406, 0), (b'intensity', 1, 0x1403, 12),
+                            (b'classification', 1, 0x1401, 14)]]
+        self.Enable(0x0b71)
+        self.ClearColor(0.035, 0.06, 0.085, 1.0)
+        self.count = 0
+        self.buffer = C.c_uint()
+        self.mesh_buffer = C.c_uint()
+        self.mesh_program = 0
+        self.filter_classes = False
+        self.class_counts = np.zeros(256, dtype=np.int64)
+
+        self.palette = C.c_uint()
+        self.GenTextures(1, C.byref(self.palette))
+        self.ActiveTexture(0x84c1)  # GL_TEXTURE1
+        self.BindTexture(0x0de1, self.palette)
+        self.TexParameteri(0x0de1, 0x2801, 0x2600)
+        self.TexParameteri(0x0de1, 0x2800, 0x2600)
+        self.TexImage2D(0x0de1, 0, 0x1908, 256, 1, 0, 0x1908, 0x1401, self.palette_rgba)
+        self.Uniform1i(self.uniforms['classPalette'], 1)
+        self.ActiveTexture(0x84c0)
+        self.check_error('classification palette upload')
+
+    def compile_program(self, vertex, fragment, xyz_location=None):
+        program = self.CreateProgram()
+        shaders = []
+        try:
+            for kind, code in [(0x8b31, vertex), (0x8b30, fragment)]:
+                shader = self.CreateShader(kind)
+                shaders.append(shader)
+                source = C.c_char_p(code)
+                self.ShaderSource(shader, 1, C.byref(source), None)
+                self.CompileShader(shader)
+                self.check_status(shader, self.GetShaderiv, self.GetShaderInfoLog, 0x8b81)
+                self.AttachShader(program, shader)
+            if xyz_location is not None:
+                self.BindAttribLocation(program, xyz_location, b'xyz')
+            self.LinkProgram(program)
+            self.check_status(program, self.GetProgramiv, self.GetProgramInfoLog, 0x8b82)
+        except Exception:
+            self.DeleteProgram(program)
+            raise
+        finally:
+            for shader in shaders:
+                self.DeleteShader(shader)
+        return program
+
+    @staticmethod
+    def check_status(obj, get_status, get_log, field):
+        status = C.c_int()
+        get_status(obj, field, C.byref(status))
+        if not status.value:
+            log = C.create_string_buffer(8192)
+            get_log(obj, len(log), None, log)
+            raise RuntimeError(log.value.decode(errors='replace'))
+
+    def check_error(self, stage):
+        error = self.GetError()
+        if error:
+            raise RuntimeError(f'OpenGL error 0x{error:04x} during {stage}')
+
+    def upload(self, path, info, blocks, count_classes=False):
+        self.UseProgram(self.program)
+        count = info['count']
+        if count > 2**31 - 1:
+            raise ValueError('Tile exceeds the OpenGL vertex count limit')
+        points = np.memmap(path, mode='r', dtype=VERTEX, shape=(count,))
+        buffer = C.c_uint()
+        self.GenBuffers(1, C.byref(buffer))
+        class_counts = np.zeros(256, dtype=np.int64)
+        try:
+            self.BindBuffer(0x8892, buffer)
+            self.BufferData(0x8892, points.nbytes, None, 0x88e4)
+            self.check_error('vertex buffer allocation')
+            chunk_bytes = 32 * 1024**2
+            for offset in range(0, points.nbytes, chunk_bytes):
+                self.BufferSubData(0x8892, offset, min(chunk_bytes, points.nbytes - offset),
+                                   points.ctypes.data + offset)
+                if count_classes:
+                    batch = points[offset // VERTEX.itemsize:(offset + chunk_bytes) // VERTEX.itemsize]
+                    class_counts += np.bincount(batch['classification'], minlength=256)
+            self.Finish()
+            self.check_error('full tile upload')
+        except Exception:
+            self.DeleteBuffers(1, C.byref(buffer))
+            self.BindBuffer(0x8892, self.buffer)
+            raise
+        for location, size, kind, offset in self.attributes:
+            self.EnableVertexAttribArray(location)
+            self.VertexAttribPointer(location, size, kind, 0, VERTEX.itemsize, C.c_void_p(offset))
+        self.Uniform2f(self.uniforms['elevation'], info['bounds'][2] - info['origin'][2],
+                       info['bounds'][5] - info['origin'][2])
+        self.Uniform1f(self.uniforms['intensityMax'], info['intensity_max'])
+        self.DeleteBuffers(1, C.byref(self.buffer))
+        self.buffer = buffer
+        self.class_counts = class_counts
+        self.count = count
+        self.blocks = blocks
+        self.clear_mesh()
+
+    def clear_mesh(self):
+        if self.mesh_buffer.value:
+            self.DeleteBuffers(1, C.byref(self.mesh_buffer))
+            self.mesh_buffer.value = 0
+
+    def upload_mesh(self, path, triangle_count, blocks):
+        if not self.mesh_program:
+            self.mesh_program = self.compile_program(MESH_VERTEX_SHADER, MESH_FRAGMENT_SHADER,
+                                                     xyz_location=self.attributes[0][0])
+            self.mesh_camera = self.GetUniformLocation(self.mesh_program, b'camera')
+        faces = np.memmap(path, mode='r', dtype='<u4', shape=(triangle_count, 3))
+        buffer = C.c_uint()
+        target = 0x8893  # GL_ELEMENT_ARRAY_BUFFER
+        self.GenBuffers(1, C.byref(buffer))
+        try:
+            self.BindBuffer(target, buffer)
+            self.BufferData(target, faces.nbytes, None, 0x88e4)
+            self.check_error('triangle index buffer allocation')
+            chunk_bytes = 32 * 1024**2
+            for offset in range(0, faces.nbytes, chunk_bytes):
+                self.BufferSubData(target, offset, min(chunk_bytes, faces.nbytes - offset),
+                                   faces.ctypes.data + offset)
+            self.Finish()
+            self.check_error('triangle index upload')
+        except Exception:
+            self.DeleteBuffers(1, C.byref(buffer))
+            raise
+        self.clear_mesh()
+        self.mesh_buffer = buffer
+        self.mesh_blocks = blocks
+
+    def close(self):
+        self.clear_mesh()
+        if self.mesh_program:
+            self.DeleteProgram(self.mesh_program)
+        self.DeleteBuffers(1, C.byref(self.buffer))
+        self.DeleteTextures(1, C.byref(self.palette))
+        self.DeleteProgram(self.program)
+
+    def set_hidden_classes(self, hidden):
+        self.UseProgram(self.program)
+        entries = bytearray(self.palette_rgba)
+        for code in hidden:
+            entries[4 * code + 3] = 0
+        self.ActiveTexture(0x84c1)
+        self.BindTexture(0x0de1, self.palette)
+        self.TexSubImage2D(0x0de1, 0, 0, 0, 256, 1, 0x1908, 0x1401, bytes(entries))
+        self.ActiveTexture(0x84c0)
+        self.filter_classes = bool(hidden)
+        self.Uniform1i(self.uniforms['filterClasses'], self.filter_classes)
+        self.check_error('classification visibility update')
+
+    def draw(self, width, height, camera, mode=0, point_size=1, selected=None, pixel_ratio=1, *, faces=False):
+        self.Viewport(0, 0, width, height)
+        self.Clear(0x4000 | 0x0100)
+        if self.count and camera is not None:
+            self.Enable(0x0b71)
+            if faces:
+                self.UseProgram(self.mesh_program)
+                self.UniformMatrix4fv(self.mesh_camera, 1, 0, camera.ctypes.data)
+                self.BindBuffer(0x8893, self.mesh_buffer)
+                ranges = self.mesh_blocks.visible_ranges(camera)
+                for first, count in ranges:
+                    self.DrawElements(0x0004, 3 * count, 0x1405, C.c_void_p(first * 12))
+                if selected is None:
+                    return sum(count for _, count in ranges)
+            self.UseProgram(self.program)
+            self.ActiveTexture(0x84c1)
+            self.BindTexture(0x0de1, self.palette)
+            self.ActiveTexture(0x84c0)
+            self.UniformMatrix4fv(self.uniforms['camera'], 1, 0, camera.ctypes.data)
+            self.Uniform1i(self.uniforms['filterClasses'], self.filter_classes and not faces)
+            if not faces:
+                self.Uniform1i(self.uniforms['mode'], mode)
+                self.PointSize(point_size)
+                ranges = self.blocks.visible_ranges(camera)
+                for first, count in ranges:
+                    self.DrawArrays(0, first, count)
+            if selected is not None:
+                self.Disable(0x0b71)  # Keep the selected return visible in dense terrain.
+                for marker_mode, size in [(3, 9), (4, 5)]:
+                    self.Uniform1i(self.uniforms['mode'], marker_mode)
+                    self.PointSize(size * pixel_ratio)
+                    self.DrawArrays(0, selected, 1)
+                self.Enable(0x0b71)
+            return sum(count for _, count in ranges)
+        return 0
+
+
+class Camera:
+    def __init__(self, info, aspect):
+        bounds = info['bounds']
+        self.extents = np.subtract(bounds[3:], bounds[:3])
+        self.radius = max(float(np.linalg.norm(self.extents)) / 2, .001)
+        self.near = max(self.radius * .00005, .00001)
+        self.fit_count = 0
+        self.fit(aspect)
+
+    def fit(self, aspect, top=False):
+        self.fit_count += 1
+        self.center_point = None
+        self.yaw, self.pitch = (-math.pi/2, math.pi/2) if top else (-math.pi/4, .85)
+        right, up, backward = self.axes()
+        # tan(90° / 2) is 1, so a point's horizontal allowance equals its depth.
+        half = self.extents / 2
+        distance = max(np.abs(backward + axis) @ half
+                       for axis in (right, -right, up * aspect, -up * aspect))
+        self.position = backward * (distance * 1.15 + self.near)
+
+    def vantage(self):
+        return self.position
+
+    def jump_to(self, point, distance):
+        self.position = point + self.axes()[2] * distance
+        self.center_point = None
+
+    def axes(self):
+        cy, sy = math.cos(self.yaw), math.sin(self.yaw)
+        cp, sp = math.cos(self.pitch), math.sin(self.pitch)
+        if abs(self.pitch) == math.pi / 2:
+            cp = 0.
+        return np.array([[-sy, cy, 0], [-sp*cy, -sp*sy, cp], [cp*cy, cp*sy, sp]])
+
+    def rotate(self, yaw, pitch, *, pivot=None):
+        if not (yaw or pitch):
+            return
+        previous_angles = self.yaw, self.pitch
+        if pivot is not None:
+            # Keep the pivot at the same screen position and distance.
+            local_offset = self.axes() @ (self.position - pivot)
+        self.yaw = math.remainder(self.yaw + yaw, math.tau)
+        self.pitch = max(-math.pi/2, min(math.pi/2, self.pitch + pitch))
+        if pivot is not None and (self.yaw, self.pitch) != previous_angles:
+            self.position = pivot + local_offset @ self.axes()
+
+    def navigate(self, forward, strafe, yaw, pitch, elapsed, *, horizontal=0, vertical=0, pivot=None):
+        if not (forward or strafe or yaw or pitch or horizontal or vertical):
+            return False
+        self.rotate(yaw * elapsed * 1.2, pitch * elapsed * 1.0, pivot=pivot)
+        if forward or strafe or horizontal or vertical:
+            right, _, backward = self.axes()
+            # Yaw retains the screen's horizontal forward direction at nadir.
+            ground_forward = np.array([-math.cos(self.yaw), -math.sin(self.yaw), 0])
+            direction = -forward * backward + strafe * right + horizontal * ground_forward
+            direction[2] += vertical
+            distance = self.movement_distance(backward)
+            self.position += direction * (.85 * distance * elapsed / max(1, float(np.linalg.norm(direction))))
+        return True
+
+    def movement_distance(self, backward):
+        if self.center_point is not None:
+            offset = self.center_point - self.position
+            if offset @ backward < 0:
+                return float(np.linalg.norm(offset))
+        outside = np.maximum(np.abs(self.position) - self.extents / 2, 0)
+        return max(self.radius * .025 / .85, float(np.linalg.norm(outside)))
+
+    def pan(self, dx, dy, width):
+        right, up, backward = self.axes()
+        distance = self.movement_distance(backward)
+        self.position += (-dx * right + dy * up) * (2 * distance / width)
+
+    def matrix(self, aspect):
+        right, up, backward = self.axes()
+        forward = -backward
+        far = max(float(np.linalg.norm(self.position)) + self.radius + self.near, 2 * self.near)
+        # clip.w is forward distance. Map near and far depths to -w and +w.
+        depth_scale = (far + self.near) / (far - self.near)
+        basis = np.array([right, up * aspect, forward * depth_scale, forward])
+        offset = -basis @ self.position
+        offset[2] -= 2 * far * self.near / (far - self.near)
+        # CPU helpers use row vectors. Store the transposed matrix contiguously
+        # so OpenGL reads those same coefficients in column-major order.
+        return np.column_stack((basis, offset)).T.astype(np.float32, order='C')
+
+
+def dimensions(sdl, window):
+    width, height = C.c_int(), C.c_int()
+    sdl.SDL_GL_GetDrawableSize(window, C.byref(width), C.byref(height))
+    return max(width.value, 1), max(height.value, 1)
+
+
+def report_preparation(path, cache_dir, progress=lambda count, total: None):
+    path = point_cloud_path(path)
+    start = perf_counter()
+    packed, info, cached = prepare(path, cache_dir, progress)
+    print(f'{"Cache lookup" if cached else "LAZ decode and cache write"}: '
+          f'{perf_counter()-start:.3f} s | {info["count"]:,} points | '
+          f'{info["count"] * VERTEX.itemsize / 1e6:.1f} MB', flush=True)
+    start = perf_counter()
+    vertices, blocks, indexed = prepare_spatial(packed, info, progress)
+    print(f'{"Spatial cache lookup" if indexed else "Spatial cache build"}: '
+          f'{perf_counter()-start:.3f} s', flush=True)
+    return vertices, info, blocks
+
+
+def coordinate_rows(camera, georef, point, center, eye):
+    azimuth = 'Vertical view'
+    if abs(math.cos(camera.pitch)) > 1e-10:
+        forward = np.array([-math.cos(camera.yaw), -math.sin(camera.yaw), 0.])
+        step = max(float(max(camera.extents[:2])) * .01, 1e-7)
+        azimuth = georef.azimuth(eye, forward, step)
+    inclination = round(-math.degrees(camera.pitch), 1)
+    inclination_text = f'{inclination:+.1f}°' if inclination else '0.0°'
+    point_label = 'Center point' if center else 'Cursor point'
+    point_value = 'No point in view'
+    if point is not None:
+        point_value = georef.location(point)
+    return ((point_label, point_value),
+            ('Point elev.', georef.elevation(point) if point is not None else '—'),
+            ('Vantage', georef.location(eye)),
+            ('View azimuth', azimuth),
+            ('View inclination', inclination_text),
+            ('Vantage elev.', georef.elevation(eye)))
+
+
+def benchmark_tile(renderer, width, height, packed, info, blocks, frames):
+    start = perf_counter()
+    renderer.upload(packed, info, blocks, count_classes=False)
+    print(f'Memory-mapped read + GPU upload: {perf_counter()-start:.3f} s', flush=True)
+    camera = Camera(info, width/height)
+    start = perf_counter()
+    first_count = renderer.draw(width, height, camera.matrix(width/height))
+    renderer.Finish()
+    renderer.check_error('first frame')
+    print(f'First draw: {(perf_counter()-start)*1000:.1f} ms', flush=True)
+    pixels = np.empty((height, width, 4), dtype=np.uint8)
+    renderer.ReadPixels(0, 0, width, height, 0x1908, 0x1401, pixels.ctypes.data)
+    renderer.check_error('frame readback')
+    colored = np.count_nonzero(pixels[:, :, 0] > 40)
+    if not colored:
+        raise RuntimeError('Full-resolution draw produced no visible terrain')
+    print(f'{first_count:,} / {renderer.count:,} vertices submitted in the fitted view | '
+          f'{colored:,} terrain pixels')
+    for label, approach in [('Fitted', 1), ('Close-up', 8)]:
+        camera.fit(width/height)
+        distance = np.linalg.norm(camera.position) / approach
+        # Keep the benchmark orbit above the tile even for a tall scan.
+        distance = max(distance, (camera.extents[2] / 2 + camera.near) / math.sin(camera.pitch))
+        times, counts = [], []
+        for _ in range(frames):
+            start = perf_counter()
+            camera.yaw += .012
+            camera.position = camera.axes()[2] * distance
+            counts.append(renderer.draw(width, height, camera.matrix(width/height)))
+            renderer.Finish()
+            times.append(perf_counter()-start)
+        renderer.check_error('orbit benchmark')
+        print(f'{label} | {len(times)} orbit frames at {width} × {height} | '
+              f'{np.median(counts):,.0f} median vertices submitted | '
+              f'{len(times)/sum(times):.1f} FPS, median {np.median(times)*1000:.1f} ms, '
+              f'p95 {np.percentile(times,95)*1000:.1f} ms (no swap)', flush=True)
+    print(f'Peak process RSS: {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024:.1f} MiB')
+    return
+
+
+def run_offscreen_benchmark(args):
+    sdl, window, context = init_sdl(True)
+    try:
+        renderer = Renderer(sdl.SDL_GL_GetProcAddress)
+        print('OpenGL renderer:', renderer.GetString(0x1f01).decode(), flush=True)
+        packed, info, blocks = report_preparation(args.tile, args.cache_dir)
+        benchmark_tile(renderer, *dimensions(sdl, window), packed, info, blocks, args.benchmark)
+        renderer.close()
+    finally:
+        sdl.SDL_GL_DeleteContext(context)
+        sdl.SDL_DestroyWindow(window)
+        sdl.SDL_Quit()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('tile', nargs='?', type=Path, help='LAS/LAZ path (defaults to settings.yaml)')
+    parser.add_argument('--cache-dir', type=Path, default=REPO_DIR / '.cache/full-resolution')
+    parser.add_argument('--prepare-only', action='store_true', help='Decode or verify cache without opening a window')
+    parser.add_argument('--benchmark', type=int, metavar='FRAMES', help='Measure this many orbit draws and exit')
+    parser.add_argument('--offscreen', action='store_true', help='Use an offscreen SDL context for a benchmark')
+    args = parser.parse_args()
+    if (args.benchmark is not None and args.benchmark < 1) or (args.offscreen and not args.benchmark):
+        parser.error('Benchmark frame count must be positive, and --offscreen requires --benchmark')
+    try:
+        if args.tile is None and (args.prepare_only or args.offscreen):
+            args.tile = headless_default_tile(SETTINGS_PATH)
+        if args.prepare_only:
+            report_preparation(args.tile, args.cache_dir)
+            print(f'Peak process RSS: {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024:.1f} MiB')
+        elif args.offscreen:
+            os.environ.setdefault('SDL_VIDEODRIVER', 'offscreen')
+            run_offscreen_benchmark(args)
+        else:
+            from .qt_viewer import run_qt
+            return run_qt(args)
+    except (ValueError, OSError, RuntimeError) as error:
+        print(f'Terrain: {error}', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

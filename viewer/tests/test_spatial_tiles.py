@@ -1,15 +1,17 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
-from full_resolution import HEADER_BYTES, VERTEX
-from native_viewer import Camera
-from spatial_tiles import prepare_spatial
+from viewer.full_resolution import HEADER_BYTES, VERTEX
+from viewer.native_viewer import Camera
+from viewer.spatial_tiles import prepare_spatial, source_row_dtype, source_rows_path
 
 
 class SpatialTileTests(unittest.TestCase):
+    @patch('viewer.spatial_tiles.CHUNK_POINTS', 4000)
     def test_packed_records_and_culling_at_different_views(self):
         rng = np.random.default_rng(14)
         source = np.zeros(12000, dtype=VERTEX)
@@ -27,6 +29,14 @@ class SpatialTileTests(unittest.TestCase):
             reordered = np.fromfile(path, dtype=VERTEX)
             np.testing.assert_array_equal(np.sort(reordered, order='intensity'), source)
             self.assertTrue(prepare_spatial(packed, info)[2])
+            rows_path = source_rows_path(path)
+            rows = np.fromfile(rows_path, dtype=source_row_dtype(len(source)))
+            np.testing.assert_array_equal(reordered, source[rows])
+            vertices_inode = path.stat().st_ino
+            rows_path.unlink()
+            self.assertTrue(prepare_spatial(packed, info)[2])
+            self.assertEqual(path.stat().st_ino, vertices_inode)
+            np.testing.assert_array_equal(np.fromfile(rows_path, dtype=rows.dtype), rows)
 
             aspect = 1.6
             camera = Camera(info, aspect)
