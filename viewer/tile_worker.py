@@ -33,12 +33,22 @@ def read_point(path, row):
     return {name: records[name][0].item() for name in records.dtype.names}
 
 
+def tile_srs(path):
+    try:
+        return pdal.Pipeline(json.dumps([{
+            'type': 'readers.las', 'filename': str(path)
+        }])).quickinfo.get('readers.las', {}).get('srs', {})
+    except RuntimeError:
+        return {}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('tile', type=Path)
     parser.add_argument('cache_dir', type=Path)
     parser.add_argument('--point-index', type=int)
     parser.add_argument('--source-version')
+    parser.add_argument('--catalog', type=Path, nargs='+')
     args = parser.parse_args()
 
     def stop(signum, frame):
@@ -46,6 +56,16 @@ def main():
 
     signal.signal(signal.SIGTERM, stop)
     try:
+        if args.catalog:
+            tiles, errors = [], []
+            for candidate in args.catalog:
+                try:
+                    path = point_cloud_path(candidate)
+                    tiles.append(dict(path=str(path), info=header(path), srs=tile_srs(path)))
+                except (OSError, ValueError) as error:
+                    errors.append(f'{candidate.name}: {error}')
+            send(tiles=tiles, errors=errors)
+            return 0
         path = point_cloud_path(args.tile)
         version = source_version(path)
         if args.point_index is not None:
@@ -64,12 +84,7 @@ def main():
             path, args.cache_dir, lambda count, total: send(stage='Decoding LAZ', count=count, total=total))
         vertices, _, _ = prepare_spatial(
             source, info, lambda count, total: send(stage='Indexing points', count=count, total=total))
-        try:
-            srs = pdal.Pipeline(json.dumps([{
-                'type': 'readers.las', 'filename': str(path)
-            }])).quickinfo.get('readers.las', {}).get('srs', {})
-        except RuntimeError:
-            srs = {}
+        srs = tile_srs(path)
         if source_version(path) != version:
             raise ValueError('The source file changed while opening the tile.')
         send(path=str(path), vertices=str(vertices), info=info, srs=srs, source_version=version)

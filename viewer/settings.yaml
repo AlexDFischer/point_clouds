@@ -52,16 +52,13 @@ navigation_center_radius_px: 10
 # returns share the same XY. LAS classification plays no role. The first
 # pass tests full 3D edge lengths. The second can add steep triangles that
 # pass the same limits in XY, touch an open edge, and leave at most two
-# faces on every edge. Both passes apply the XY circumradius test.
+# faces on every edge when adding steep faces.
 # Restart Terrain after editing. Each combination of settings has its own cache.
 triangulation:
   # Hard upper limit on each edge's 3D length in pass 1 and horizontal
   # length in pass 2. Pass 2 can bridge large Z changes over short XY spans.
   # Terrain uses the source XYZ numbers directly. On a meter-based tile,
   # 2.0 means 2 meters. On a foot-based tile, it means 2 feet.
-  # This also caps the XY circumradius, the radius of the circle through
-  # the triangle's three corners as seen from above. A long, skinny triangle
-  # can fail this test even when all its edges are short enough.
   # Lower this to leave wider gaps open and restrict the horizontal reach
   # of cliff faces. Raise it to allow wider spans, subject to the local test.
   max_edge_length: 2.0
@@ -74,7 +71,7 @@ triangulation:
   # Use 1.0 or higher. Lower values leave more gaps, especially where a dense
   # patch borders a sparse patch. Raise this first if small gaps are too common
   # and you want to keep the same maximum span.
-  edge_spacing_ratio: 5
+  edge_spacing_ratio: 20
 
   # Positive integer. At each endpoint, Terrain measures XY distances to
   # this many nearest distinct XY positions (excluding the endpoint) and

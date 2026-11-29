@@ -24,7 +24,8 @@ DEFAULT_POINT_SIZE = 3
 
 # Only the SDL functions needed to create a window, context, and handle input.
 def init_sdl(hidden):
-    library = find_library('SDL2-2.0')
+    bundled = Path(sys.prefix) / 'lib/libSDL2.so'
+    library = str(bundled) if bundled.is_file() else find_library('SDL2-2.0')
     if not library:
         raise RuntimeError('SDL2 runtime library is required')
     sdl = C.CDLL(library)
@@ -70,10 +71,16 @@ uniform float intensityMax;
 uniform int mode;
 uniform int filterClasses;
 uniform sampler2D classPalette;
+uniform vec3 groundLimit;
 varying vec3 color;
 
 void main() {
     gl_Position = camera * vec4(xyz, 1.0);
+    vec2 offset = xyz.xy - groundLimit.xy;
+    if (groundLimit.z > 0.0 && dot(offset, offset) > groundLimit.z) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
     vec4 entry;
     if (mode == 1 || filterClasses != 0)
         entry = texture2D(classPalette, vec2((classification + 0.5) / 256.0, 0.5));
@@ -121,8 +128,12 @@ void main() {
 '''
 MESH_FRAGMENT_SHADER = b'''#version 120
 varying vec3 position;
+uniform vec3 groundLimit;
 void main() {
     vec3 normal = normalize(cross(dFdx(position), dFdy(position)));
+    vec2 offset = position.xy - groundLimit.xy;
+    if (groundLimit.z > 0.0 && dot(offset, offset) > groundLimit.z)
+        discard;
     if (normal.z < 0.0)
         normal = -normal;
     float shade = 0.32 + 0.68 * max(0.0, dot(normal, normalize(vec3(-0.45, 0.55, 0.75))));
@@ -148,6 +159,7 @@ def face_color_indices(faces, point_classes, rarity_rank):
 
 class Renderer:
     def __init__(self, lookup, palette=PALETTE):
+        self.lookup = lookup
         self.palette_rgba = palette
         u, i, f, p, s = C.c_uint, C.c_int, C.c_float, C.c_void_p, C.c_char_p
         for name, result, args in [
@@ -161,6 +173,7 @@ class Renderer:
             ('GetUniformLocation', i, [u,s]), ('Uniform1i', None, [i,i]),
             ('BindAttribLocation', None, [u, u, s]),
             ('Uniform1f', None, [i,f]), ('Uniform2f', None, [i,f,f]),
+            ('Uniform3f', None, [i,f,f,f]),
             ('UniformMatrix4fv', None, [i,i,C.c_ubyte,p]),
             ('GenBuffers', None, [i,p]), ('DeleteBuffers', None, [i,p]), ('BindBuffer', None, [u,u]),
             ('BufferData', None, [u,C.c_ssize_t,p,u]),
@@ -187,7 +200,8 @@ class Renderer:
         self.program = program
         self.UseProgram(program)
         self.uniforms = {key: self.GetUniformLocation(program, key.encode()) for key in
-                         ('camera', 'elevation', 'intensityMax', 'mode', 'filterClasses', 'classPalette', 'roundPoints')}
+                         ('camera', 'elevation', 'intensityMax', 'mode', 'filterClasses', 'classPalette', 'roundPoints',
+                          'groundLimit')}
         self.attributes = [(self.GetAttribLocation(program, name), size, kind, offset)
                            for name, size, kind, offset in
                            [(b'xyz', 3, 0x1406, 0), (b'intensity', 1, 0x1403, 12),
@@ -200,6 +214,7 @@ class Renderer:
         self.mesh_buffer = C.c_uint()
         self.mesh_program = 0
         self.filter_classes = False
+        self.hidden_classes = frozenset()
         self.class_counts = np.zeros(256, dtype=np.int64)
 
         self.palette = C.c_uint()
@@ -296,12 +311,21 @@ class Renderer:
             self.DeleteBuffers(1, C.byref(self.mesh_buffer))
             self.mesh_buffer.value = 0
 
+    def clear_tile(self):
+        self.clear_mesh()
+        if self.buffer.value:
+            self.DeleteBuffers(1, C.byref(self.buffer))
+            self.buffer.value = 0
+        self.count = 0
+        self.point_classes = None
+
     def upload_mesh(self, path, triangle_count, blocks):
         if not self.mesh_program:
             self.mesh_program = self.compile_program(MESH_VERTEX_SHADER, MESH_FRAGMENT_SHADER,
                                                      locations=((b'xyz', self.attributes[0][0]),
                                                                 (b'classification', self.attributes[2][0])))
             self.mesh_camera = self.GetUniformLocation(self.mesh_program, b'camera')
+            self.mesh_ground_limit = self.GetUniformLocation(self.mesh_program, b'groundLimit')
             self.UseProgram(self.mesh_program)
             self.Uniform1i(self.GetUniformLocation(self.mesh_program, b'classPalette'), 1)
         faces = np.memmap(path, mode='r', dtype='<u4', shape=(triangle_count, 3))
@@ -331,10 +355,9 @@ class Renderer:
         self.mesh_blocks = blocks
 
     def close(self):
-        self.clear_mesh()
+        self.clear_tile()
         if self.mesh_program:
             self.DeleteProgram(self.mesh_program)
-        self.DeleteBuffers(1, C.byref(self.buffer))
         self.DeleteTextures(1, C.byref(self.palette))
         self.DeleteProgram(self.program)
 
@@ -348,13 +371,24 @@ class Renderer:
         self.TexSubImage2D(0x0de1, 0, 0, 0, 256, 1, 0x1908, 0x1401, bytes(entries))
         self.ActiveTexture(0x84c0)
         self.filter_classes = bool(hidden)
+        self.hidden_classes = frozenset(hidden)
         self.Uniform1i(self.uniforms['filterClasses'], self.filter_classes)
         self.check_error('classification visibility update')
 
-    def draw(self, width, height, camera, mode=0, point_size=DEFAULT_POINT_SIZE, selected=None, pixel_ratio=1, *, faces=False):
+    def clear_frame(self, width, height):
         self.Viewport(0, 0, width, height)
         self.Clear(0x4000 | 0x0100)
+
+    def draw(self, width, height, camera, mode=0, point_size=DEFAULT_POINT_SIZE, selected=None, pixel_ratio=1,
+             *, faces=False, clear=True, limit=None):
+        if clear:
+            self.clear_frame(width, height)
         if self.count and camera is not None:
+            ground = (0., 0., 0.) if limit is None else (*limit[0], limit[1]**2)
+            self.BindBuffer(0x8892, self.buffer)
+            for location, size, kind, offset in self.attributes:
+                self.EnableVertexAttribArray(location)
+                self.VertexAttribPointer(location, size, kind, 0, VERTEX.itemsize, C.c_void_p(offset))
             self.Enable(0x0b71)
             self.ActiveTexture(0x84c1)
             self.BindTexture(0x0de1, self.palette)
@@ -362,8 +396,9 @@ class Renderer:
             if faces:
                 self.UseProgram(self.mesh_program)
                 self.UniformMatrix4fv(self.mesh_camera, 1, 0, camera.ctypes.data)
+                self.Uniform3f(self.mesh_ground_limit, *ground)
                 self.BindBuffer(0x8893, self.mesh_buffer)
-                ranges = self.mesh_blocks.visible_ranges(camera)
+                ranges = self.mesh_blocks.visible_ranges(camera, limit)
                 self.ShadeModel(0x1d00)  # GL_FLAT takes gl_Color from the last triangle vertex.
                 for first, count in ranges:
                     self.DrawElements(0x0004, 3 * count, 0x1405, C.c_void_p(first * 12))
@@ -372,12 +407,13 @@ class Renderer:
                     return sum(count for _, count in ranges)
             self.UseProgram(self.program)
             self.UniformMatrix4fv(self.uniforms['camera'], 1, 0, camera.ctypes.data)
+            self.Uniform3f(self.uniforms['groundLimit'], *ground)
             self.Uniform1i(self.uniforms['filterClasses'], self.filter_classes and not faces)
             if not faces:
                 self.Uniform1i(self.uniforms['mode'], mode)
                 self.Uniform1i(self.uniforms['roundPoints'], point_size > 1)
                 self.PointSize(point_size)
-                ranges = self.blocks.visible_ranges(camera)
+                ranges = self.blocks.visible_ranges(camera, limit)
                 for first, count in ranges:
                     self.DrawArrays(0, first, count)
             if selected is not None:
@@ -394,11 +430,15 @@ class Renderer:
 class Camera:
     def __init__(self, info, aspect):
         bounds = info['bounds']
-        self.extents = np.subtract(bounds[3:], bounds[:3])
-        self.radius = max(float(np.linalg.norm(self.extents)) / 2, .001)
-        self.near = max(self.radius * .00005, .00001)
+        self.set_reference(np.zeros(3), np.subtract(bounds[3:], bounds[:3]))
+        self.scene_far = 0.
         self.fit_count = 0
         self.fit(aspect)
+
+    def set_reference(self, center, extents):
+        self.center, self.extents = center, extents
+        self.radius = max(float(np.linalg.norm(extents)) / 2, .001)
+        self.near = max(self.radius * .00005, .00001)
 
     def fit(self, aspect, top=False):
         self.fit_count += 1
@@ -409,7 +449,7 @@ class Camera:
         half = self.extents / 2
         distance = max(np.abs(backward + axis) @ half
                        for axis in (right, -right, up * aspect, -up * aspect))
-        self.position = backward * (distance * 1.15 + self.near)
+        self.position = self.center + backward * (distance * 1.15 + self.near)
 
     def vantage(self):
         return self.position
@@ -456,7 +496,7 @@ class Camera:
             offset = self.center_point - self.position
             if offset @ backward < 0:
                 return float(np.linalg.norm(offset))
-        outside = np.maximum(np.abs(self.position) - self.extents / 2, 0)
+        outside = np.maximum(np.abs(self.position - self.center) - self.extents / 2, 0)
         return max(self.radius * .025 / .85, float(np.linalg.norm(outside)))
 
     def pan(self, dx, dy, width):
@@ -467,7 +507,8 @@ class Camera:
     def matrix(self, aspect):
         right, up, backward = self.axes()
         forward = -backward
-        far = max(float(np.linalg.norm(self.position)) + self.radius + self.near, 2 * self.near)
+        far = max(float(np.linalg.norm(self.position - self.center)) + self.radius + self.near,
+                  self.scene_far, 2 * self.near)
         # clip.w is forward distance. Map near and far depths to -w and +w.
         depth_scale = (far + self.near) / (far - self.near)
         basis = np.array([right, up * aspect, forward * depth_scale, forward])

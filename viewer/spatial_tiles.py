@@ -26,10 +26,14 @@ def source_row_dtype(total):
     return np.dtype('<u4' if total <= 2**32 else '<u8')
 
 
+def spatial_path(source):
+    return source.with_suffix('.grid-v1.bin')
+
+
 def prepare_spatial(source, info, progress=lambda count, total: None):
     """Build a spatial cache with a source record number for each reordered vertex."""
-    destination = source.with_suffix('.grid-v1.bin')
-    index = source.with_suffix('.grid-v1.npz')
+    destination = spatial_path(source)
+    index = destination.with_suffix('.npz')
     total = info['count']
     rows = source_rows_path(destination)
     row_dtype = source_row_dtype(total)
@@ -109,7 +113,7 @@ class Blocks:
         for block in np.argsort(limits, kind='stable'):
             yield limits[block], int(self.starts[block]), int(self.ends[block] - self.starts[block])
 
-    def visible_blocks(self, camera):
+    def visible_blocks(self, camera, limit=None):
         planes = clip_planes(camera)
         normals = planes[:3]
         offsets = planes[3]
@@ -119,11 +123,17 @@ class Blocks:
         camera = camera.astype(float)
         terms = (np.abs(self.centers) + self.radii) @ np.abs(camera[:3]) + np.abs(camera[3])
         margin = (np.tile(terms[:, :3], (1, 2)) + terms[:, 3:4] + 1) * (8 * np.finfo(np.float32).eps)
-        return np.all(centers - radii <= margin, axis=1)
+        visible = np.all(centers - radii <= margin, axis=1)
+        if limit is not None:
+            eye, radius = limit
+            delta = np.maximum(np.abs(self.centers[:, :2] - eye) - self.radii[:, :2], 0)
+            # Leave a small margin for the float32 radius test in the shaders.
+            visible &= np.sum(delta**2, axis=1) <= (radius * (1 + 8 * np.finfo(np.float32).eps))**2
+        return visible
 
-    def nearest_screen_ranges(self, camera, size, pixel):
+    def nearest_screen_ranges(self, camera, size, pixel, limit=None):
         """Yield visible blocks in order of their minimum possible pixel distance."""
-        visible = np.flatnonzero(self.visible_blocks(camera))
+        visible = np.flatnonzero(self.visible_blocks(camera, limit))
         if not len(visible):
             return
         cube = np.array([(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)])
@@ -152,8 +162,8 @@ class Blocks:
             block = visible[i]
             yield limits[i], int(self.starts[block]), int(self.ends[block] - self.starts[block])
 
-    def visible_ranges(self, camera):
-        keep = self.visible_blocks(camera)
+    def visible_ranges(self, camera, limit=None):
+        keep = self.visible_blocks(camera, limit)
         starts, ends = self.starts[keep], self.ends[keep]
         if not len(starts):
             return []

@@ -49,7 +49,7 @@ def block_results(build_block, workers):
 
 def mesh_path(vertices, settings):
     key = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:16]
-    return vertices.with_suffix(f'.mesh-v3-{key}.bin')
+    return vertices.with_suffix(f'.mesh-v4-{key}.bin')
 
 
 def cached_mesh(faces):
@@ -153,7 +153,7 @@ def build_mesh(vertices, info, settings, progress=lambda count, total: None, *, 
     grid_high = np.asarray(info['bounds'][3:5]) - origin[:2]
     grid_spacing = np.maximum((grid_high - grid_low) / GRID, 1e-9)
     max_edge = settings['max_edge_length']
-    # An accepted circumcircle and every bounded spacing query fit inside this halo.
+    # Include neighboring vertices and their bounded spacing queries.
     halo = 2 * max_edge
     jitter = 1e-10 * max(1., float(np.max(grid_high - grid_low)))
     occupied = offsets[1:] > offsets[:-1]
@@ -270,11 +270,8 @@ def chunk_triangles(xyz, ids, grid_low, grid_spacing, cell, settings, jitter, de
     edges = np.roll(vertices, -1, axis=1) - vertices
     horizontal_sq = np.sum(edges[:, :, :2]**2, axis=2)
     lengths_sq = horizontal_sq + edges[:, :, 2]**2
-    area_twice = np.abs(edges[:, 0, 0] * edges[:, 1, 1] - edges[:, 0, 1] * edges[:, 1, 0])
-    # Circumradius in XY is abc / (2 * twice the triangle area).
-    circum_numerator = np.prod(horizontal_sq, axis=1)
-    keep = ((area_twice > 0) & (circum_numerator <= (2 * max_edge * area_twice)**2)
-            & np.all(horizontal_sq <= max_edge**2, axis=1))
+    area_twice = edges[:, 0, 0] * edges[:, 1, 1] - edges[:, 0, 1] * edges[:, 1, 0]
+    keep = (area_twice != 0) & np.all(horizontal_sq <= max_edge**2, axis=1)
     triangles, lengths_sq, horizontal_sq = triangles[keep], lengths_sq[keep], horizontal_sq[keep]
     if not len(triangles):
         return empty, empty

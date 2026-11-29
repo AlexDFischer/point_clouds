@@ -27,12 +27,18 @@ def read_cache(path):
     return info
 
 
+def packed_path(path, cache_dir, stat=None):
+    if stat is None:
+        stat = path.stat()
+    fingerprint = hashlib.sha256(f'v1:{path}:{stat.st_size}:{stat.st_mtime_ns}'.encode()).hexdigest()
+    return cache_dir / (fingerprint + '.bin')
+
+
 def prepare(path, cache_dir, progress=lambda count, total: None):
     path = Path(path).resolve(strict=True)
-    stat = path.stat()
-    fingerprint = hashlib.sha256(f'v1:{path}:{stat.st_size}:{stat.st_mtime_ns}'.encode()).hexdigest()
     cache_dir.mkdir(parents=True, exist_ok=True)
-    destination = cache_dir / (fingerprint + '.bin')
+    stat = path.stat()
+    destination = packed_path(path, cache_dir, stat)
     if destination.exists():
         return destination, read_cache(destination), True
 

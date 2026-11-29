@@ -44,7 +44,8 @@ class TileCoordinates:
             vertical_wkt = srs.get('vertical', '')
             datum = 'NAVD88' if 'NAVD88' in vertical_wkt else 'source Z'
             self.vertical = ' '.join(value for value in (unit, datum) if value)
-            library = find_library('proj')
+            bundled = Path(sys.prefix) / 'lib/libproj.so'
+            library = str(bundled) if bundled.is_file() else find_library('proj')
             if not library:
                 self.error = 'PROJ library unavailable'
                 return
@@ -53,6 +54,7 @@ class TileCoordinates:
                 ('proj_context_create', C.c_void_p, []),
                 ('proj_context_destroy', None, [C.c_void_p]),
                 ('proj_context_set_database_path', C.c_int, [C.c_void_p, C.c_char_p, C.c_void_p, C.c_void_p]),
+                ('proj_context_set_search_paths', None, [C.c_void_p, C.c_int, C.POINTER(C.c_char_p)]),
                 ('proj_create_crs_to_crs', C.c_void_p, [C.c_void_p, C.c_char_p, C.c_char_p, C.c_void_p]),
                 ('proj_normalize_for_visualization', C.c_void_p, [C.c_void_p, C.c_void_p]),
                 ('proj_trans', ProjCoordinate, [C.c_void_p, C.c_int, ProjCoordinate]),
@@ -61,11 +63,14 @@ class TileCoordinates:
                 function = getattr(self.proj, name)
                 function.restype, function.argtypes = result, args
             self.context = self.proj.proj_context_create()
-            for directory in (Path(sys.prefix) / 'share/proj', Path('/usr/share/proj')):
-                database = directory / 'proj.db'
-                if database.is_file() and self.proj.proj_context_set_database_path(
-                        self.context, bytes(database), None, None):
-                    break
+            # Keep the packaged library and its database together. The system
+            # library otherwise uses its own configured search paths.
+            share = Path(sys.prefix) / 'share' if bundled.is_file() else Path('/usr/share')
+            database = share / 'proj/proj.db'
+            if database.is_file():
+                paths = (C.c_char_p * 1)(bytes(database.parent))
+                self.proj.proj_context_set_search_paths(self.context, 1, paths)
+                self.proj.proj_context_set_database_path(self.context, bytes(database), None, None)
             raw = self.proj.proj_create_crs_to_crs(self.context, horizontal.encode(), b'EPSG:4326', None)
             if raw:
                 try:
@@ -149,7 +154,7 @@ class PointPicker:
                     nearest = xyz[best].astype(float)
         return nearest
 
-    def pick(self, matrix, size, pixel, hidden, point_size, center=False):
+    def pick(self, matrix, size, pixel, hidden, point_size, center=False, *, limit=None):
         if self.classes <= hidden:
             return None
         width, height = size
@@ -165,23 +170,23 @@ class PointPicker:
             narrowed = matrix.copy()
             narrowed[:, :2] -= matrix[:, 3:4] * (clip_x, clip_y)
             narrowed[:, :2] *= (width/(2*radius), height/(2*radius))
-            ranges = ((0, start, count) for start, count in self.blocks.visible_ranges(narrowed))
-            hit = self.pick_ranges(matrix, size, pixel, hidden_mask, ranges, radius)
+            ranges = ((0, start, count) for start, count in self.blocks.visible_ranges(narrowed, limit))
+            hit = self.pick_ranges(matrix, size, pixel, hidden_mask, ranges, radius, ground_limit=limit)
             if hit is not None:
                 return hit
 
-        ranges = self.blocks.nearest_screen_ranges(matrix, size, pixel)
-        return self.pick_ranges(matrix, size, pixel, hidden_mask, ranges)
+        ranges = self.blocks.nearest_screen_ranges(matrix, size, pixel, limit)
+        return self.pick_ranges(matrix, size, pixel, hidden_mask, ranges, ground_limit=limit)
 
-    def select(self, matrix, size, pixel, hidden, radius):
+    def select(self, matrix, size, pixel, hidden, radius, *, limit=None):
         if self.classes <= hidden:
             return None
         hidden_mask = np.zeros(256, dtype=bool)
         hidden_mask[list(hidden)] = True
-        ranges = self.blocks.nearest_screen_ranges(matrix, size, pixel)
-        return self.pick_ranges(matrix, size, pixel, hidden_mask, ranges, circle_radius=radius)
+        ranges = self.blocks.nearest_screen_ranges(matrix, size, pixel, limit)
+        return self.pick_ranges(matrix, size, pixel, hidden_mask, ranges, circle_radius=radius, ground_limit=limit)
 
-    def pick_center(self, matrix, size, hidden, eye, radius):
+    def pick_center(self, matrix, size, hidden, eye, radius, *, limit=None):
         if self.classes <= hidden:
             return None
         width, height = size
@@ -191,14 +196,16 @@ class PointPicker:
         narrowed = matrix.copy()
         box_radius = max(.5, radius)
         narrowed[:, :2] *= (width / (2 * box_radius), height / (2 * box_radius))
-        nearby = ((0, start, count) for start, count in self.blocks.visible_ranges(narrowed))
-        point = self.pick_ranges(matrix, size, pixel, hidden_mask, nearby, circle_radius=radius, eye=eye)
+        nearby = ((0, start, count) for start, count in self.blocks.visible_ranges(narrowed, limit))
+        point = self.pick_ranges(matrix, size, pixel, hidden_mask, nearby, circle_radius=radius, eye=eye,
+                                 ground_limit=limit)
         if point is not None:
             return point
-        ranges = self.blocks.nearest_screen_ranges(matrix, size, pixel)
-        return self.pick_ranges(matrix, size, pixel, hidden_mask, ranges)
+        ranges = self.blocks.nearest_screen_ranges(matrix, size, pixel, limit)
+        return self.pick_ranges(matrix, size, pixel, hidden_mask, ranges, ground_limit=limit)
 
-    def pick_ranges(self, matrix, size, pixel, hidden_mask, ranges, radius=None, *, circle_radius=None, eye=None):
+    def pick_ranges(self, matrix, size, pixel, hidden_mask, ranges, radius=None, *,
+                    circle_radius=None, eye=None, ground_limit=None):
         width, height = size
         x, y = pixel
         best = None
@@ -222,6 +229,11 @@ class PointPicker:
                     keep &= dx**2 + dy**2 <= radius**2
                 if circle_limit is not None:
                     keep &= dx**2 + dy**2 <= circle_limit
+                if ground_limit is not None and keep.any():
+                    rows = np.flatnonzero(keep)
+                    origin, maximum = ground_limit
+                    xy = xyz[rows, :2] - origin
+                    keep[rows] = np.sum(xy**2, axis=1) <= maximum**2
                 selected = xyz[keep]
                 if not len(selected):
                     continue

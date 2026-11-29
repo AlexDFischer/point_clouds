@@ -94,6 +94,22 @@ class NavigationTests(unittest.TestCase):
             clip = np.r_[target, 1] @ self.camera.matrix(1.2)
             np.testing.assert_allclose(clip[[0, 1, 3]], [0, 0, distance], atol=1e-4)
 
+    def test_top_fit_uses_remote_tiles_center_and_dimensions(self):
+        center = np.array([2400., -3200., 600.])
+        extents = np.array([250., 1000., 80.])
+        standalone = Camera({'bounds': np.r_[-extents / 2, extents / 2]}, 1.2)
+        standalone.fit(1.2, top=True)
+
+        self.camera.set_reference(center, extents)
+        self.camera.fit(1.2, top=True)
+
+        np.testing.assert_allclose(self.camera.vantage() - center, standalone.vantage())
+        np.testing.assert_array_equal(self.camera.axes(), standalone.axes())
+        self.assertEqual(self.camera.near, standalone.near)
+        corners = center + np.array([[125, 500, 40], [-125, -500, -40]])
+        clip = np.column_stack((corners, np.ones(len(corners)))) @ self.camera.matrix(1.2)
+        self.assertTrue((np.abs(clip[:, :3]) <= clip[:, 3:4]).all())
+
     def test_opengl_matrix_buffer_matches_cpu_projection_at_high_altitude(self):
         import ctypes
 

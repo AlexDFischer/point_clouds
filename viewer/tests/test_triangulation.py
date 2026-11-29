@@ -61,6 +61,16 @@ class TriangulationTests(unittest.TestCase):
             self.assertTrue(np.all(np.ptp(xyz[:, :, 0], axis=1) <= 1))
             self.assertGreater(len(np.unique(packed['classification'][faces])), 2)
 
+    def test_skinny_triangle_passes_when_its_edges_are_short(self):
+        # The circumradius is over 10 despite all three edges being under 1.
+        points = np.array([[0., 0., 0.], [.9, 0., 0.], [.45, .01, 0.]])
+        settings = {**MESH_DEFAULTS, 'max_edge_length': 1., 'edge_spacing_ratio': 10.}
+        with tempfile.TemporaryDirectory() as folder:
+            vertices, info = self.prepare(folder, points)
+            path, count = build_mesh(vertices, info, settings)
+            self.assertEqual(count, 1)
+            np.testing.assert_array_equal(np.sort(np.fromfile(path, dtype='<u4')), [0, 1, 2])
+
     def test_steep_faces_bridge_short_horizontal_cliff_but_leave_wide_gaps(self):
         x, y = np.meshgrid(np.r_[np.arange(5), np.arange(5, 10), np.arange(15, 20)], np.arange(6))
         x = x.ravel()

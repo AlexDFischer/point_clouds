@@ -20,7 +20,7 @@ if find_spec('PySide6'):
     from PySide6.QtOpenGLWidgets import QOpenGLWidget
     from PySide6.QtWidgets import (
         QApplication, QCheckBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
-        QLabel, QLineEdit, QMainWindow, QProgressBar, QPushButton, QScrollArea, QSpinBox, QSplitter,
+        QLabel, QLineEdit, QMainWindow, QMenu, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
         QTableWidget, QTableWidgetItem,
         QToolButton, QVBoxLayout, QWidget,
     )
@@ -33,7 +33,7 @@ elif find_spec('PyQt6'):
     from PyQt6.QtOpenGLWidgets import QOpenGLWidget
     from PyQt6.QtWidgets import (
         QApplication, QCheckBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
-        QLabel, QLineEdit, QMainWindow, QProgressBar, QPushButton, QScrollArea, QSpinBox, QSplitter,
+        QLabel, QLineEdit, QMainWindow, QMenu, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
         QTableWidget, QTableWidgetItem,
         QToolButton, QVBoxLayout, QWidget,
     )
@@ -41,11 +41,13 @@ else:
     raise RuntimeError('Install PySide6 or PyQt6 to run the Qt viewer.')
 
 from .coordinates import PointPicker, TileCoordinates, parse_wgs84
+from .full_resolution import packed_path
 from .las_header import LAS_PATTERNS, point_cloud_path
 from .lidar_classes import class_label, format_share, palette_with_overrides
 from .minimap import overview_frame, view_footprint
 from .native_viewer import DEFAULT_POINT_SIZE, Camera, Renderer, REPO_DIR, SETTINGS_PATH, benchmark_tile, coordinate_rows
-from .spatial_tiles import Blocks, source_row_dtype, source_rows_path
+from .spatial_tiles import Blocks, source_row_dtype, source_rows_path, spatial_path
+from .tile_scene import ScenePicker, nearby_tiles, tile_extents, tile_matrix
 from .triangulation import available_cores, cached_mesh, mesh_path
 from .viewer_config import default_tile, mesh_settings, read_settings, sidebar_sections
 
@@ -140,11 +142,13 @@ class TileLoader(QProcess):
         self.finished.connect(self.finished_loading)
         self.errorOccurred.connect(self.process_error)
 
-    def load(self, path, point_index=None, source_version=None):
+    def load(self, path, point_index=None, source_version=None, *, catalog=None):
         python = os.environ.get('POINT_CLOUD_PDAL_PYTHON') or sys.executable
         arguments = ['-m', 'viewer.tile_worker', str(path), str(self.cache_dir.resolve())]
         if point_index is not None:
             arguments += ['--point-index', str(point_index), '--source-version', source_version]
+        if catalog:
+            arguments += ['--catalog', *map(str, catalog)]
         self.run_worker(python, arguments)
 
     def run_worker(self, python, arguments):
@@ -192,44 +196,95 @@ class TileLoader(QProcess):
 
 
 class TileOverview(QWidget):
+    tile_menu_requested = Signal(str, object)
+
     def __init__(self):
         super().__init__()
         self.setMinimumHeight(144)
         self.extents = self.matrix = self.eye = None
+        self.tiles = {}
+        self.in_view = ()
+        self.ground_radius = None
 
-    def set_view(self, camera, matrix):
-        self.extents, self.matrix, self.eye = camera.extents, matrix, camera.vantage()[:2].copy()
+    def set_tiles(self, tiles):
+        self.tiles = tiles
+        if not tiles:
+            self.matrix = self.eye = None
+            self.in_view = ()
+            self.update()
+            return
+        self.in_view = tuple(path for path in self.in_view if path in tiles)
+        lower = np.min([tile['shift'] - tile['extents']/2 for tile in tiles.values()], axis=0)
+        upper = np.max([tile['shift'] + tile['extents']/2 for tile in tiles.values()], axis=0)
+        self.map_center = (upper + lower) / 2
+        self.extents = upper - lower
+
+    def set_view(self, camera, matrix, in_view, ground_radius=None):
+        self.matrix, self.eye = matrix, camera.vantage()[:2].copy()
+        self.in_view = in_view
+        self.ground_radius = ground_radius
         self.update()
 
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    def map_geometry(self):
         size = min(self.height() - 8, self.width() // 2)
-        painter.setPen(QColor('#a0b3bc'))
-        painter.drawText(4, 20, 'Up = +Y')
-        for y, label, color in [(45, 'Full tile', '#626d76'), (68, 'In view', '#4ade80'),
-                                (91, 'Vantage point', '#ffc85c')]:
-            painter.fillRect(4, y-10, 10, 10, QColor(color))
-            painter.setPen(self.palette().color(QPalette.ColorRole.WindowText))
-            painter.drawText(23, y, label)
-        if self.matrix is None:
-            return
         map_x = self.width() - size - 4
-        center, scale = overview_frame(self.extents, self.eye, size)
+        center, scale = overview_frame(self.extents, self.eye - self.map_center[:2], size)
+        center += self.map_center[:2]
         factor = scale * size / 2
 
         def project(x, y):
             return QPointF(map_x + size/2 + (x-center[0])*factor,
                            self.height()/2 - (y-center[1])*factor)
 
-        half_x, half_y = self.extents[:2] / 2
-        tile = QRectF(project(-half_x, half_y), project(half_x, -half_y))
-        painter.fillRect(tile, QColor('#626d76'))
-        footprint = view_footprint(self.matrix, self.extents)
-        if footprint:
-            painter.setPen(QPen(QColor('#b0ffbd'), 1))
-            painter.setBrush(QColor('#4ade80'))
-            painter.drawPolygon(QPolygonF([project(x, y) for x, y in footprint]))
+        boxes = {}
+        for path, tile in self.tiles.items():
+            x, y = tile['shift'][:2]
+            half_x, half_y = tile['extents'][:2] / 2
+            boxes[path] = QRectF(project(x - half_x, y + half_y), project(x + half_x, y - half_y))
+        return project, factor, boxes
+
+    def contextMenuEvent(self, event):
+        if self.eye is not None and self.tiles:
+            _, _, boxes = self.map_geometry()
+            for path, box in reversed(boxes.items()):
+                if box.contains(QPointF(event.pos())):
+                    self.tile_menu_requested.emit(path, event.globalPos())
+                    event.accept()
+                    return
+        event.ignore()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QColor('#a0b3bc'))
+        painter.drawText(4, 20, 'Up = +Y')
+        for y, label, color in [(45, 'Opened tiles', '#626d76'), (68, 'In view', '#4ade80'),
+                                (91, 'Vantage point', '#ffc85c')]:
+            painter.fillRect(4, y-10, 10, 10, QColor(color))
+            painter.setPen(self.palette().color(QPalette.ColorRole.WindowText))
+            painter.drawText(23, y, label)
+        if self.matrix is None or not self.tiles:
+            return
+        project, factor, boxes = self.map_geometry()
+        for box in boxes.values():
+            painter.fillRect(box, QColor('#626d76'))
+            painter.setPen(QPen(QColor('#16232b'), 1))
+            painter.drawRect(box)
+        painter.save()
+        if self.ground_radius is not None:
+            limit = QPainterPath()
+            radius = self.ground_radius * factor
+            limit.addEllipse(project(*self.eye), radius, radius)
+            painter.setClipPath(limit)
+        for path in self.in_view:
+            tile = self.tiles[path]
+            shift = tile['shift']
+            footprint = view_footprint(tile_matrix(self.matrix, shift), tile['extents'])
+            if footprint:
+                painter.setPen(QPen(QColor('#b0ffbd'), 1))
+                painter.setBrush(QColor('#4ade80'))
+                painter.drawPolygon(QPolygonF([project(x + shift[0], y + shift[1]) for x, y in footprint]))
+        painter.restore()
         marker = project(*self.eye)
         painter.setPen(QPen(QColor('#111b22'), 1))
         painter.setBrush(QColor('#ffc85c'))
@@ -300,6 +355,26 @@ class SidebarSection(QFrame):
         self.toggle.setAccessibleName(self.toggle.toolTip())
 
 
+class ElidedLabel(QLabel):
+    def __init__(self):
+        super().__init__()
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def set_full_text(self, text):
+        self.setToolTip(text)
+        self.setAccessibleName(text)
+        self.update_text()
+
+    def update_text(self):
+        self.setText(self.fontMetrics().elidedText(self.toolTip(), Qt.TextElideMode.ElideMiddle,
+                                                   self.contentsRect().width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.update_text()
+
+
 class Sidebar(QScrollArea):
     hidden_changed = Signal(object)
     coordinate_copied = Signal(str)
@@ -332,6 +407,7 @@ class Sidebar(QScrollArea):
         self.table.cellClicked.connect(self.class_clicked)
         class_layout.addWidget(self.table)
         point_options = QFormLayout()
+        point_options.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.point_size = QSpinBox()
         self.point_size.setRange(1, keys.MAX_POINT_SIZE)
         self.point_size.setValue(keys.point_size)
@@ -348,17 +424,21 @@ class Sidebar(QScrollArea):
 
         coordinates = SidebarSection('Coordinates')
         self.coordinate_layout = QFormLayout(coordinates.body)
+        self.coordinate_layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.coordinate_names = [QLabel(name) for name in (
             'Center point', 'Point elev.', 'Vantage', 'View azimuth', 'View inclination', 'Vantage elev.')]
         self.coordinate_values = [QLabel('—') for _ in self.coordinate_names]
         for name, value in zip(self.coordinate_names, self.coordinate_values):
             value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             value.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            value.setWordWrap(True)
             self.coordinate_layout.addRow(name, value)
 
         self.jump_section = SidebarSection('Jump to point')
         jump_layout = QVBoxLayout(self.jump_section.body)
-        jump_layout.addWidget(QLabel(f'WGS 84 latitude, longitude  ·  {keys.label("jump_to_point")}'))
+        jump_hint = QLabel(f'WGS 84 latitude, longitude  ·  {keys.label("jump_to_point")}')
+        jump_hint.setWordWrap(True)
+        jump_layout.addWidget(jump_hint)
         self.jump_input = QLineEdit()
         self.jump_input.setAccessibleName('Jump to WGS 84 coordinate')
         self.jump_input.setPlaceholderText('32.0822, -104.6850')
@@ -374,6 +454,8 @@ class Sidebar(QScrollArea):
         self.selected_coordinate = QLabel()
         self.selected_coordinate.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.selected_coordinate.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.selected_coordinate.setWordWrap(True)
+        self.selected_coordinate.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         coordinate_row_layout.addWidget(self.selected_coordinate, 1)
         self.copy_coordinate_action = QAction('Copy WGS 84 coordinate', self)
         self.copy_coordinate_action.setIcon(copy_icon(self.palette().color(QPalette.ColorRole.ButtonText)))
@@ -395,7 +477,7 @@ class Sidebar(QScrollArea):
         selection_layout.addWidget(self.selection_status)
         self.point_fields = QTableWidget(0, 2)
         self.point_fields.setHorizontalHeaderLabels(['Field', 'Value'])
-        self.point_fields.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.point_fields.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.point_fields.verticalHeader().hide()
         self.point_fields.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.point_fields.setFixedHeight(238)
@@ -405,6 +487,7 @@ class Sidebar(QScrollArea):
         triangulation = SidebarSection('Triangulation')
         mesh_layout = QVBoxLayout(triangulation.body)
         mesh_options = QFormLayout()
+        mesh_options.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.mesh_cores = QSpinBox()
         cores = available_cores()
         self.mesh_cores.setRange(1, cores)
@@ -419,6 +502,10 @@ class Sidebar(QScrollArea):
         self.mesh_status = QLabel('Open a point cloud to build a triangulation.')
         self.mesh_status.setTextFormat(Qt.TextFormat.PlainText)
         self.mesh_status.setWordWrap(True)
+        self.mesh_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.mesh_tile = ElidedLabel()
+        self.mesh_tile.hide()
+        mesh_layout.addWidget(self.mesh_tile)
         mesh_layout.addWidget(self.mesh_status)
         self.mesh_progress = QProgressBar()
         self.mesh_progress.hide()
@@ -427,10 +514,11 @@ class Sidebar(QScrollArea):
 
         navigation = SidebarSection('Navigation')
         control_layout = QFormLayout(navigation.body)
-        self.orbit_checkbox = QCheckBox(f'Orbit with arrow keys ({keys.label("toggle_orbit")})')
+        control_layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        self.orbit_checkbox = QCheckBox('Orbit with arrows')
         self.orbit_checkbox.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.orbit_checkbox.setToolTip('Rotate around the center point')
-        control_layout.addRow(self.orbit_checkbox)
+        control_layout.addRow(keys.label('toggle_orbit'), self.orbit_checkbox)
         for key, action in [
             (keys.label('forward', 'backward') + ' or wheel', 'Forward / back along view'),
             (keys.label('horizontal_forward', 'horizontal_backward'), 'Horizontal forward / back'),
@@ -447,7 +535,10 @@ class Sidebar(QScrollArea):
             (keys.label('open_file'), 'Open point cloud'),
             (keys.label('close'), 'Close'),
         ]:
-            control_layout.addRow(key, QLabel(action))
+            key_label, action_label = QLabel(key), QLabel(action)
+            key_label.setWordWrap(True)
+            action_label.setWordWrap(True)
+            control_layout.addRow(key_label, action_label)
         sections = {
             'classifications': classes,
             'tile_overview': overview,
@@ -464,8 +555,9 @@ class Sidebar(QScrollArea):
         layout.addStretch()
         self.hidden, self.before_ground = set(), None
 
-    def set_classes(self, counts):
-        self.hidden, self.before_ground = set(), None
+    def set_classes(self, counts, *, reset=True):
+        if reset:
+            self.hidden, self.before_ground = set(), None
         visible = np.flatnonzero(counts)
         total = int(counts.sum())
         with QSignalBlocker(self.table):
@@ -475,7 +567,7 @@ class Sidebar(QScrollArea):
                 item = QTableWidgetItem(class_label(code))
                 item.setData(Qt.ItemDataRole.UserRole, code)
                 item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
-                item.setCheckState(Qt.CheckState.Checked)
+                item.setCheckState(Qt.CheckState.Unchecked if code in self.hidden else Qt.CheckState.Checked)
                 swatch = QPixmap(12, 12)
                 swatch.fill(QColor(*self.palette_rgba[4*code:4*code+3]))
                 item.setIcon(QIcon(swatch))
@@ -514,8 +606,7 @@ class Sidebar(QScrollArea):
     def toggle_ground(self):
         if self.before_ground is None:
             self.before_ground = self.hidden
-            self.hidden = {self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
-                           for row in range(self.table.rowCount())} - {2}
+            self.hidden = set(range(256)) - {2}
         else:
             self.hidden, self.before_ground = self.before_ground, None
         with QSignalBlocker(self.table):
@@ -532,6 +623,10 @@ class Sidebar(QScrollArea):
                 name_label.setText(name)
             if value_label.text() != value:
                 value_label.setText(value)
+
+    def show_mesh_status(self, message):
+        self.mesh_status.setText(message)
+        self.mesh_status.setToolTip(message)
 
     def copy_coordinate(self):
         coordinate = self.selected_coordinate.text()
@@ -581,8 +676,10 @@ class TerrainViewport(QOpenGLWidget):
     ground_requested = Signal()
     benchmark_finished = Signal(int)
     point_clicked = Signal(object)
-    mesh_failed = Signal(str)
+    mesh_failed = Signal(str, str)
     point_size_changed = Signal(int)
+    residents_changed = Signal()
+    neighbor_failed = Signal(str, str)
 
     def __init__(self, keys, benchmark_frames=None):
         super().__init__()
@@ -590,7 +687,14 @@ class TerrainViewport(QOpenGLWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
         self.renderer = self.camera = self.tile = self.pending = None
-        self.mesh = None
+        self.tiles = {}
+        self.neighbors = {}
+        self.neighbor_renderers = {}
+        self.wanted_tiles = ()
+        self.drawn_tiles = ()
+        self.failed_tiles = set()
+        self.selected_path = None
+        self.drawn_faces = frozenset()
         self.show_faces = False
         self.held = {}
         self.orbit_enabled = False
@@ -598,7 +702,7 @@ class TerrainViewport(QOpenGLWidget):
         self.pointer = self.drag_origin = None
         self.left_press = self.selected_vertex = None
         self.mode, self.point_size = 1, keys.point_size
-        self.hidden = self.applied_hidden = frozenset()
+        self.hidden = frozenset()
         self.benchmark_frames = benchmark_frames
         self.frame_timer = QTimer(self, interval=8)
         self.frame_timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -628,9 +732,90 @@ class TerrainViewport(QOpenGLWidget):
     def cleanup_gl(self):
         if self.renderer is not None:
             self.makeCurrent()
+            self.release_neighbors()
             self.renderer.close()
             self.renderer = None
             self.doneCurrent()
+
+    def release_neighbors(self):
+        for renderer in self.neighbor_renderers.values():
+            renderer.close()
+        self.neighbor_renderers.clear()
+
+    def set_tiles(self, tiles):
+        origin = np.asarray(self.tile['info']['origin'])
+        self.tiles = {}
+        self.neighbors.clear()
+        self.drawn_tiles = ()
+        self.drawn_faces = frozenset()
+        self.failed_tiles.clear()
+        for entry in tiles:
+            info = entry['info']
+            self.tiles[entry['path']] = {
+                'shift': (np.asarray(info['bounds'][:3]) + info['bounds'][3:]) / 2 - origin,
+                'extents': tile_extents(info),
+                'info': info,
+            }
+        self.update_scene_bounds()
+        if len(self.tiles) > 1:
+            self.fit_tile(self.tile['path'], top=True)
+        self.update_neighborhood()
+
+    def update_scene_bounds(self):
+        first = next(iter(self.tiles.values()))
+        self.tile_edge = max(first['extents'][:2])
+        self.camera.scene_far = self.tile_edge * 2 + max(
+            abs(tile['shift'][2]) + tile['extents'][2] / 2 for tile in self.tiles.values()
+        ) if len(self.tiles) > 1 else 0.
+
+    @property
+    def anchor_path(self):
+        return self.tile['path'] if self.tile is not None else None
+
+    def tile_payload(self, path):
+        return self.tile if path == self.anchor_path else self.neighbors.get(path)
+
+    def fit_tile(self, path, *, top):
+        tile = self.tiles[path]
+        self.camera.set_reference(tile['shift'], tile['extents'])
+        width, height = self.pixel_size()
+        self.camera.fit(width/height, top=top)
+        self.orbit_pivot = None
+
+    def remove_tile(self, path):
+        tile = self.tiles.pop(path)
+        if path == self.anchor_path:
+            self.tile = None
+        self.failed_tiles.discard(path)
+        self.neighbors.pop(path, None)
+        if self.tiles:
+            self.update_scene_bounds()
+            if self.camera.center is tile['shift']:
+                first = next(iter(self.tiles.values()))
+                self.camera.set_reference(first['shift'], first['extents'])
+            self.update_neighborhood()
+        else:
+            self.camera = None
+            self.wanted_tiles = self.drawn_tiles = ()
+            self.drawn_faces = frozenset()
+            self.presented_frames.clear()
+            self.held.clear()
+            self.frame_timer.stop()
+        self.update()
+
+    def update_neighborhood(self):
+        self.wanted_tiles = nearby_tiles(self.tiles, self.camera.vantage(), self.tile_edge)
+        self.failed_tiles.intersection_update(self.wanted_tiles)
+        for path in self.neighbors.keys() - set(self.wanted_tiles):
+            del self.neighbors[path]
+
+    def resident_tiles(self):
+        return tuple(payload for path in self.drawn_tiles if path in self.wanted_tiles
+                     if (payload := self.tile_payload(path)) is not None)
+
+    def scene_picker(self):
+        limit = (self.camera.vantage()[:2].copy(), self.tile_edge) if len(self.tiles) > 1 else None
+        return ScenePicker(self.resident_tiles(), self.tiles, limit, self.drawn_faces)
 
     def pixel_size(self):
         dpr = self.devicePixelRatioF()
@@ -647,14 +832,9 @@ class TerrainViewport(QOpenGLWidget):
         width, height = self.pixel_size()
         return self.camera.matrix(width/height)
 
-    @property
-    def pick_hidden(self):
-        return frozenset() if self.show_faces else self.hidden
-
     def set_faces(self, enabled):
-        previous_hidden = self.pick_hidden
         self.show_faces = enabled
-        if self.pick_hidden != previous_hidden:
+        if self.camera is not None:
             self.camera.center_point = None
             self.orbit_pivot = None
         self.change_view()
@@ -678,6 +858,7 @@ class TerrainViewport(QOpenGLWidget):
                     return
 
                 recovering_context = payload is self.tile
+                self.release_neighbors()
                 self.renderer.upload(vertices, info, blocks, count_classes=True)
                 if not recovering_context:
                     self.presented_frames.clear()
@@ -686,30 +867,95 @@ class TerrainViewport(QOpenGLWidget):
                     self.tile = payload
                     self.hidden = frozenset()
                     self.selected_vertex = None
-                    self.mesh = None
-                    self.show_faces = False
+                    self.selected_path = None
                     self.tile_ready.emit(payload, self.renderer.class_counts)
-                self.renderer.set_hidden_classes(self.hidden)
-                self.applied_hidden = self.hidden
             except (ValueError, OSError, RuntimeError) as error:
                 self.load_failed.emit(str(error))
                 if self.benchmark_frames:
                     self.benchmark_finished.emit(1)
                     return
 
-        if self.hidden != self.applied_hidden:
-            self.renderer.set_hidden_classes(self.hidden)
-            self.applied_hidden = self.hidden
-        if self.show_faces and not self.renderer.mesh_buffer.value:
+        if self.camera is None:
+            self.release_neighbors()
+            self.renderer.clear_tile()
+            self.renderer.clear_frame(width, height)
+            return
+        self.draw_tiles(width, height)
+        self.frame_painted = True
+
+    def draw_tiles(self, width, height):
+        anchor = self.anchor_path
+        for path in self.neighbor_renderers.keys() - set(self.wanted_tiles):
+            self.neighbor_renderers.pop(path).close()
+        if anchor not in self.wanted_tiles:
+            self.renderer.clear_tile()
+        elif not self.renderer.count and anchor not in self.failed_tiles:
             try:
-                self.renderer.upload_mesh(*self.mesh)
+                self.renderer.upload(self.tile['vertices'], self.tile['info'], self.tile['blocks'], count_classes=True)
             except (OSError, ValueError, RuntimeError) as error:
-                self.set_faces(False)
-                self.mesh_failed.emit(str(error))
-        matrix = self.view_matrix() if self.camera is not None else None
-        self.renderer.draw(width, height, matrix, self.mode, self.point_size_pixels(),
-                           self.selected_vertex, self.devicePixelRatioF(), faces=self.show_faces)
-        self.frame_painted = matrix is not None
+                self.neighbor_failed.emit(anchor, str(error))
+
+        # Upload one tile per paint and evict distant buffers before allocating new ones.
+        for path in self.wanted_tiles:
+            if path in self.neighbors and path not in self.neighbor_renderers:
+                payload = self.neighbors[path]
+                renderer = None
+                try:
+                    renderer = Renderer(self.renderer.lookup, palette=self.keys.palette)
+                    renderer.upload(payload['vertices'], payload['info'], payload['blocks'], count_classes=True)
+                    self.neighbor_renderers[path] = renderer
+                except (OSError, ValueError, RuntimeError) as error:
+                    if renderer is not None:
+                        renderer.close()
+                    del self.neighbors[path]
+                    self.neighbor_failed.emit(path, str(error))
+                self.update()
+                break
+
+        matrix = self.view_matrix()
+        drawn = set()
+        faces_drawn = set()
+        uploaded_mesh = False
+        self.renderer.clear_frame(width, height)
+        eye = self.camera.vantage()[:2]
+        for path in sorted(self.wanted_tiles, key=lambda tile: tile == self.selected_path):
+            renderer = self.renderer if path == anchor else self.neighbor_renderers.get(path)
+            if renderer is None or not renderer.count:
+                continue
+            if renderer.hidden_classes != self.hidden:
+                renderer.set_hidden_classes(self.hidden)
+            tile = self.tiles[path]
+            mesh = tile.get('mesh')
+            payload = self.tile_payload(path)
+            if (self.show_faces and mesh is not None and mesh[1] and tile['mesh_vertices'] == payload['vertices'] and
+                    not tile.get('mesh_upload_failed') and not renderer.mesh_buffer.value):
+                if uploaded_mesh:
+                    self.update()
+                else:
+                    uploaded_mesh = True
+                    try:
+                        renderer.upload_mesh(*mesh)
+                    except (OSError, ValueError, RuntimeError) as error:
+                        tile['mesh_upload_failed'] = True
+                        self.mesh_failed.emit(path, str(error))
+            faces = self.show_faces and bool(renderer.mesh_buffer.value)
+            if faces:
+                faces_drawn.add(path)
+            local_matrix = matrix if path == anchor else tile_matrix(matrix, tile['shift'])
+            selected = self.selected_vertex if path == (self.selected_path or anchor) else None
+            limit = (eye - self.tiles[path]['shift'][:2], self.tile_edge) if len(self.tiles) > 1 else None
+            renderer.draw(width, height, local_matrix, self.mode, self.point_size_pixels(),
+                          selected, self.devicePixelRatioF(), faces=faces, clear=False,
+                          limit=limit)
+            drawn.add(path)
+        drawn_tiles = tuple(path for path in self.wanted_tiles if path in drawn)
+        if faces_drawn != self.drawn_faces:
+            self.drawn_faces = frozenset(faces_drawn)
+            self.camera.center_point = None
+            self.orbit_pivot = None
+        if drawn_tiles != self.drawn_tiles:
+            self.drawn_tiles = drawn_tiles
+            self.residents_changed.emit()
 
     def record_presented_frame(self):
         # Qt can swap the window for sidebar updates without repainting the scene.
@@ -741,7 +987,7 @@ class TerrainViewport(QOpenGLWidget):
 
     def set_hidden(self, hidden):
         self.hidden = hidden
-        if self.camera is not None and not self.show_faces:
+        if self.camera is not None:
             self.camera.center_point = None
             self.orbit_pivot = None
         self.change_view()
@@ -775,9 +1021,7 @@ class TerrainViewport(QOpenGLWidget):
             super().keyPressEvent(event)
             return
         if action in ('fit_view', 'top_view'):
-            width, height = self.pixel_size()
-            self.camera.fit(width/height, top=(action == 'top_view'))
-            self.orbit_pivot = None
+            self.fit_tile(next(iter(self.tiles)), top=(action == 'top_view'))
         elif action == 'cycle_colors':
             self.mode = (self.mode + 1) % 3
             self.color_changed.emit(('Elevation', 'Classification', 'Intensity')[self.mode])
@@ -910,17 +1154,22 @@ class TerrainWindow(QMainWindow):
         self.viewport = TerrainViewport(keys, args.benchmark)
         self.sidebar = None
         self.toast = None
-        self.georef = self.picker = self.future = self.request = self.picked = None
+        self.georef = self.future = self.request = self.picked = None
         self.hover_kind = None
         self.center_future = self.center_request = None
-        self.jump_future = None
+        self.jump_future = self.jump_waiting = None
         self.click_id = self.click_request = self.click_future = None
         self.details_pending = self.details_request = None
         self.pick_worker = None
         self.loader = TileLoader(args.cache_dir, self)
+        self.catalog_loader = TileLoader(args.cache_dir, self)
+        self.neighbor_loader = TileLoader(args.cache_dir, self)
+        self.pending_catalog = None
+        self.neighbor_job = None
         self.details_loader = TileLoader(args.cache_dir, self)
         self.mesh_loader = TileLoader(args.cache_dir, self)
-        self.mesh_job_tile = None
+        self.mesh_prepare = TileLoader(args.cache_dir, self)
+        self.mesh_job = None
         self.details_loader.ready.connect(self.show_point_details)
         self.details_loader.failed.connect(self.point_details_failed)
         self.directory = args.tile.parent if args.tile.parent.is_dir() else REPO_DIR
@@ -953,6 +1202,10 @@ class TerrainWindow(QMainWindow):
             faces_action.triggered.connect(self.toggle_faces)
             self.addAction(faces_action)
             self.sidebar.build_mesh_button.clicked.connect(self.build_triangulation)
+            self.sidebar.overview.tile_menu_requested.connect(self.show_tile_menu)
+            self.mesh_prepare.progress.connect(self.sidebar.show_mesh_status)
+            self.mesh_prepare.ready.connect(self.start_mesh_worker)
+            self.mesh_prepare.failed.connect(self.mesh_failed)
             self.mesh_loader.progress_counts.connect(self.update_mesh_progress)
             self.mesh_loader.ready.connect(self.mesh_ready)
             self.mesh_loader.failed.connect(self.mesh_failed)
@@ -999,6 +1252,8 @@ class TerrainWindow(QMainWindow):
             splitter.setSizes([self.width() - 348 - splitter.handleWidth(), 348])
             self.statusBar().addPermanentWidget(self.progress)
             self.viewport.tile_ready.connect(self.show_tile)
+            self.viewport.residents_changed.connect(self.update_resident_tiles)
+            self.viewport.neighbor_failed.connect(self.neighbor_failed)
             self.viewport.point_clicked.connect(self.select_point)
             self.viewport.view_changed.connect(self.refresh_view)
             self.viewport.color_changed.connect(self.sidebar.set_mode)
@@ -1015,6 +1270,10 @@ class TerrainWindow(QMainWindow):
         self.loader.progress.connect(self.load_progress)
         self.loader.ready.connect(self.prepared)
         self.loader.failed.connect(self.load_failed)
+        self.catalog_loader.ready.connect(self.catalog_ready)
+        self.catalog_loader.failed.connect(self.load_failed)
+        self.neighbor_loader.ready.connect(self.neighbor_ready)
+        self.neighbor_loader.failed.connect(self.neighbor_load_failed)
         self.viewport.load_failed.connect(self.load_failed)
         QTimer.singleShot(0, lambda: self.open_file(args.tile))
         QTimer.singleShot(1500, self.check_context)
@@ -1047,11 +1306,39 @@ class TerrainWindow(QMainWindow):
             self.load_failed('Qt could not create a desktop OpenGL context.')
 
     def choose_file(self):
-        name, _ = QFileDialog.getOpenFileName(
-            self, 'Open point cloud', str(self.directory), f'LiDAR point clouds ({LAS_PATTERNS})')
-        if name:
-            self.open_file(Path(name))
+        names, _ = QFileDialog.getOpenFileNames(
+            self, 'Open point clouds', str(self.directory), f'LiDAR point clouds ({LAS_PATTERNS})')
+        if names:
+            self.open_files(map(Path, names))
         self.viewport.setFocus()
+
+    def open_files(self, paths):
+        paths = list(dict.fromkeys(paths))
+        if self.loading or not paths:
+            return
+        if len(paths) == 1:
+            self.open_file(paths[0])
+            return
+        self.loading = True
+        self.open_action.setEnabled(False)
+        self.load_progress(f'Reading bounds for {len(paths)} tiles…')
+        self.catalog_loader.load(paths[0], catalog=paths)
+
+    def catalog_ready(self, payload):
+        entries = list({entry['path']: entry for entry in payload['tiles']}.values())
+        if not entries:
+            self.load_failed(payload['errors'][0] if payload['errors'] else 'No readable point clouds.')
+            return
+        anchor = entries[0]
+        crs_keys = ('horizontal', 'vertical')
+        signature = tuple(anchor['srs'].get(key) for key in crs_keys)
+        compatible = [entry for entry in entries
+                      if tuple(entry['srs'].get(key) for key in crs_keys) == signature]
+        self.pending_catalog = compatible
+        skipped = len(entries) - len(compatible)
+        if skipped or payload['errors']:
+            self.show_toast(f'Skipped {skipped} with a different CRS and {len(payload["errors"])} unreadable tiles.')
+        self.begin_open(Path(anchor['path']))
 
     def open_file(self, path):
         if self.loading:
@@ -1061,6 +1348,10 @@ class TerrainWindow(QMainWindow):
         except (OSError, ValueError) as error:
             self.load_failed(str(error))
             return
+        self.pending_catalog = None
+        self.begin_open(path)
+
+    def begin_open(self, path):
         self.directory = path.parent
         self.loading = True
         self.open_action.setEnabled(False)
@@ -1072,16 +1363,20 @@ class TerrainWindow(QMainWindow):
             self.statusBar().showMessage(message)
             self.progress.show()
 
+    def unpack_tile(self, payload):
+        vertices = Path(payload['vertices'])
+        with np.load(vertices.with_suffix('.npz'), allow_pickle=False) as index:
+            payload['blocks'] = Blocks(index['offsets'], index['low'], index['high'])
+        payload['vertices'] = vertices
+        if self.sidebar is not None:
+            total = payload['info']['count']
+            payload['source_rows'] = np.memmap(
+                source_rows_path(vertices), mode='r', dtype=source_row_dtype(total), shape=(total,))
+        return payload
+
     def prepared(self, payload):
         try:
-            vertices = Path(payload['vertices'])
-            with np.load(vertices.with_suffix('.npz'), allow_pickle=False) as index:
-                payload['blocks'] = Blocks(index['offsets'], index['low'], index['high'])
-            payload['vertices'] = vertices
-            if self.sidebar is not None:
-                total = payload['info']['count']
-                payload['source_rows'] = np.memmap(
-                    source_rows_path(vertices), mode='r', dtype=source_row_dtype(total), shape=(total,))
+            self.unpack_tile(payload)
         except (OSError, KeyError, ValueError) as error:
             self.load_failed(str(error))
             return
@@ -1089,6 +1384,7 @@ class TerrainWindow(QMainWindow):
         self.viewport.schedule_tile(payload)
 
     def load_failed(self, message):
+        self.pending_catalog = None
         self.loading = False
         self.open_action.setEnabled(True)
         self.progress.hide()
@@ -1103,22 +1399,25 @@ class TerrainWindow(QMainWindow):
         if self.georef is not None:
             self.georef.close()
         self.georef = TileCoordinates(info, payload['srs'])
-        self.picker = PointPicker(payload['vertices'], info, payload['blocks'], np.flatnonzero(counts))
-        for future in (self.future, self.center_future, self.click_future, self.jump_future):
-            if future is not None:
-                future.cancel()
-        self.future = self.request = self.picked = self.hover_kind = None
-        self.center_future = self.center_request = None
-        self.jump_future = None
+        payload['picker'] = PointPicker(payload['vertices'], info, payload['blocks'], np.flatnonzero(counts))
+        catalog, self.pending_catalog = self.pending_catalog or [payload], None
+        self.viewport.set_tiles(catalog)
+        self.sidebar.overview.set_tiles(self.viewport.tiles)
+        if self.neighbor_job is not None:
+            self.neighbor_loader.terminate()
+        self.reset_view_picks()
+        self.cancel_point_jump()
+        if self.click_future is not None:
+            self.click_future.cancel()
         self.click_id = self.click_request = self.click_future = self.details_pending = None
         self.sidebar.show_selection()
         self.sidebar.set_classes(counts)
-        if self.mesh_job_tile is not None:
+        if self.mesh_job is not None:
+            self.mesh_prepare.terminate()
             self.mesh_loader.terminate()
-        self.load_cached_mesh()
+        self.load_cached_mesh(payload['path'], payload['vertices'])
         self.update_mesh_panel()
-        self.setWindowTitle(f'Terrain — {info["name"]} — {info["count"]:,} points')
-        self.statusBar().showMessage(f'{info["count"]:,} points')
+        self.update_tile_status()
         self.loading = False
         self.open_action.setEnabled(True)
         self.progress.hide()
@@ -1128,108 +1427,319 @@ class TerrainWindow(QMainWindow):
         self.update_fps()
         self.refresh_view()
 
-    def load_cached_mesh(self):
+    def load_next_neighbor(self):
         view = self.viewport
-        path = mesh_path(view.tile['vertices'], view.keys.mesh_settings)
-        cached = cached_mesh(path)
-        if cached is not None:
-            count, offsets, low, high = cached
-            view.mesh = path, count, Blocks(offsets, low, high)
+        if self.loading or self.neighbor_job is not None or not view.tiles:
+            return
+        paths = view.wanted_tiles
+        if self.jump_waiting is not None:
+            paths = (self.jump_waiting[0], *paths)
+        for path in paths:
+            if view.tile_payload(path) is None and path not in view.failed_tiles:
+                self.neighbor_job = view.tiles, path
+                self.statusBar().showMessage(f'Loading nearby tile {Path(path).name}…')
+                self.neighbor_loader.load(path)
+                return
+
+    def neighbor_ready(self, payload):
+        (scene, path), self.neighbor_job = self.neighbor_job, None
+        view = self.viewport
+        jumping = self.jump_waiting is not None and path == self.jump_waiting[0]
+        if scene is view.tiles and path in view.tiles and (path in view.wanted_tiles or jumping):
+            try:
+                self.unpack_tile(payload)
+                if jumping:
+                    _, xy = self.jump_waiting
+                    self.jump_waiting = None
+                    picker = PointPicker(payload['vertices'], payload['info'], payload['blocks'], ())
+                    self.start_jump(path, xy, picker)
+                if path in view.wanted_tiles:
+                    self.load_cached_mesh(path, payload['vertices'])
+                    view.neighbors[path] = payload
+                    if path == next(iter(view.tiles)) and self.mesh_job is None:
+                        self.update_mesh_panel()
+                    view.update()
+            except (OSError, KeyError, ValueError) as error:
+                self.neighbor_failed(path, str(error))
+        if scene is view.tiles and path in view.tiles and path not in view.failed_tiles:
+            self.update_tile_status()
+        self.load_next_neighbor()
+
+    def neighbor_load_failed(self, message):
+        (scene, path), self.neighbor_job = self.neighbor_job, None
+        if scene is self.viewport.tiles and path in scene:
+            self.neighbor_failed(path, message)
+        self.load_next_neighbor()
+
+    def neighbor_failed(self, path, message):
+        self.viewport.failed_tiles.add(path)
+        if self.jump_waiting is not None and path == self.jump_waiting[0]:
+            self.jump_waiting = None
+            self.show_toast(f'Could not open {Path(path).name}.')
+        self.statusBar().showMessage(f'{Path(path).name}: {message}')
+
+    def update_resident_tiles(self):
+        view = self.viewport
+        aggregate = np.zeros(256, dtype=np.int64)
+        for payload in view.resident_tiles():
+            path = payload['path']
+            renderer = view.renderer if payload is view.tile else view.neighbor_renderers[path]
+            aggregate += renderer.class_counts
+            if 'picker' not in payload:
+                payload['picker'] = PointPicker(payload['vertices'], payload['info'], payload['blocks'],
+                                                np.flatnonzero(renderer.class_counts))
+        self.sidebar.set_classes(aggregate, reset=False)
+        self.refresh_overview()
+
+    def load_cached_mesh(self, path, vertices):
+        tile = self.viewport.tiles[path]
+        if tile.get('mesh_vertices') != vertices:
+            tile.pop('mesh_upload_failed', None)
+        faces = mesh_path(vertices, self.viewport.keys.mesh_settings)
+        cached = cached_mesh(faces)
+        if cached is None:
+            tile.pop('mesh', None)
+            tile.pop('mesh_vertices', None)
+            return None
+        count, offsets, low, high = cached
+        tile['mesh'] = faces, count, Blocks(offsets, low, high)
+        tile['mesh_vertices'] = vertices
+        return count
+
+    def show_tile_menu(self, path, position):
+        view = self.viewport
+        if path not in view.tiles:
+            return
+        menu = QMenu(view)
+        heading = menu.addAction(Path(path).name)
+        heading.setEnabled(False)
+        menu.addSeparator()
+        menu.addAction('Copy filename', lambda: self.copy_tile_text(Path(path).name, 'Copied filename'))
+        menu.addAction('Copy full file path', lambda: self.copy_tile_text(path, 'Copied full file path'))
+        lonlat = self.georef.lonlat(view.tiles[path]['shift'])
+        if lonlat is None:
+            menu.addAction('Copy center (WGS 84 unavailable)').setEnabled(False)
+        else:
+            lon, lat = lonlat
+            center = f'{lat:.7f}, {lon:.7f}'
+            menu.addAction(f'Copy center ({center})', lambda: self.copy_tile_text(center, f'Copied "{center}"'))
+        menu.addAction('Jump to tile', lambda: self.jump_to_tile(path))
+        menu.addSeparator()
+        payload = view.tile_payload(path)
+        try:
+            vertices = (payload['vertices'] if payload is not None else
+                        spatial_path(packed_path(Path(path), self.loader.cache_dir.resolve())))
+            count = self.load_cached_mesh(path, vertices)
+        except OSError:
+            count = None
+        if count is None:
+            build = menu.addAction('Build triangulation')
+            build.setEnabled(self.mesh_job is None and not self.loading)
+            build.triggered.connect(lambda checked: self.build_tile_mesh(path))
+        else:
+            ready = menu.addAction(f'Triangulation ready · {count:,} triangles' if count
+                                   else 'No triangles passed the gap filters')
+            ready.setEnabled(False)
+        menu.addSeparator()
+        menu.addAction('Close tile', lambda: self.close_tile(path)).setEnabled(not self.loading)
+        menu.exec(position)
+        menu.deleteLater()
+
+    def copy_tile_text(self, text, message):
+        QApplication.clipboard().setText(text)
+        self.show_toast(message)
+
+    def jump_to_tile(self, path):
+        view = self.viewport
+        if path in view.tiles:
+            self.cancel_point_jump()
+            self.reset_view_picks()
+            view.failed_tiles.discard(path)
+            view.fit_tile(path, top=True)
+            view.setFocus()
+            view.change_view()
+
+    def close_tile(self, path):
+        view = self.viewport
+        if self.loading or path not in view.tiles:
+            return
+        self.cancel_point_jump()
+        self.reset_view_picks()
+        view.camera.center_point = None
+        view.orbit_pivot = None
+        view.remove_tile(path)
+        if view.selected_path == path or not view.tiles:
+            if self.click_future is not None:
+                self.click_future.cancel()
+            self.click_id = self.click_request = self.click_future = self.details_pending = None
+            view.selected_vertex = view.selected_path = None
+            self.sidebar.show_selection()
+        if self.neighbor_job is not None and self.neighbor_job[1] == path:
+            self.neighbor_loader.terminate()
+        if self.mesh_job is not None and self.mesh_job[1] == path:
+            self.mesh_prepare.terminate()
+            self.mesh_loader.terminate()
+        self.sidebar.overview.set_tiles(view.tiles)
+        self.update_tile_status()
+        self.update_mesh_panel()
+        if view.tiles:
+            view.change_view()
+        else:
+            self.pick_timer.stop()
+            self.fps_timer.stop()
+            self.georef.close()
+            self.georef = None
+            self.sidebar.set_classes(np.zeros(256, dtype=np.int64))
+            for value in self.sidebar.coordinate_values:
+                value.setText('—')
+            self.update_fps()
+        view.setFocus()
+
+    def update_tile_status(self):
+        tiles = self.viewport.tiles
+        title, status = 'Terrain', 'Open a point cloud.'
+        if len(tiles) == 1:
+            info = next(iter(tiles.values()))['info']
+            status = f'{info["count"]:,} points'
+            title = f'Terrain — {info["name"]} — {status}'
+        elif tiles:
+            title, status = f'Terrain — {len(tiles)} tiles', f'{len(tiles)} tiles opened'
+        self.setWindowTitle(title)
+        self.statusBar().showMessage(status)
 
     def update_mesh_panel(self):
         view = self.viewport
-        busy = self.mesh_job_tile is not None
-        count = view.mesh[1] if view.mesh is not None else None
+        job = self.mesh_job
+        busy = job is not None
+        tile = next(iter(view.tiles.values()), {})
+        mesh = tile.get('mesh')
+        count = mesh[1] if mesh is not None else None
         button = self.sidebar.build_mesh_button
-        enabled = view.tile is not None and not busy and count != 0
+        enabled = bool(view.tiles) and not busy and count != 0
         label = 'Build triangulation'
+        status = ''
         if busy:
             label = 'Building triangulation…'
-            status = 'Starting mesh worker…'
+            status = 'Preparing tile…'
         elif count:
             label = 'Show points' if view.show_faces else 'Show faces'
-            status = (f'Showing {count:,} triangles' if view.show_faces
-                      else f'Triangulation ready · {count:,} triangles')
+            status = f'First tile · {count:,} triangles ready' if len(view.tiles) > 1 else f'{count:,} triangles ready'
         elif count == 0:
             status = 'No triangles passed the gap filters.'
-        elif view.tile is None:
+        elif not view.tiles:
             status = 'Open a point cloud to build a triangulation.'
-        else:
-            status = ''
+        if not busy and view.tiles:
+            mode = 'Faces enabled' if view.show_faces else 'Points enabled'
+            status = f'{status}\n{mode}' if status else mode
         button.setText(label)
         button.setEnabled(enabled)
         if enabled:
             button.setCursor(Qt.CursorShape.PointingHandCursor)
         else:
             button.unsetCursor()
-        self.sidebar.mesh_status.setText(status)
+        self.sidebar.show_mesh_status(status)
+        self.sidebar.mesh_tile.setVisible(busy)
+        if busy:
+            self.sidebar.mesh_tile.set_full_text(Path(job[1]).name)
         self.sidebar.mesh_cores.setEnabled(not busy)
         self.sidebar.mesh_progress.setVisible(busy)
         if busy:
             self.sidebar.mesh_progress.setRange(0, 0)
 
     def update_mesh_progress(self, done, total):
-        if self.mesh_job_tile is self.viewport.tile:
-            status = (f'Triangulating tile · {done:,} / {total - 1:,} blocks' if done < total - 1
+        if (self.mesh_job is not None and self.mesh_job[0] is self.viewport.tiles and
+                self.mesh_job[1] in self.viewport.tiles):
+            status = (f'{done:,} / {total - 1:,} blocks' if done < total - 1
                       else 'Connecting steep faces…')
-            self.sidebar.mesh_status.setText(status)
+            self.sidebar.show_mesh_status(status)
             self.sidebar.mesh_progress.setRange(0, total)
             self.sidebar.mesh_progress.setValue(done)
 
     def build_triangulation(self):
         view = self.viewport
-        if view.mesh is not None:
-            self.toggle_faces()
+        if view.tiles:
+            path = next(iter(view.tiles))
+            if view.tiles[path].get('mesh') is not None:
+                self.toggle_faces()
+            else:
+                self.build_tile_mesh(path)
+
+    def build_tile_mesh(self, path):
+        view = self.viewport
+        if self.mesh_job is not None or self.loading or path not in view.tiles:
             return
-        if view.tile is None or self.mesh_job_tile is not None:
-            return
-        self.mesh_job_tile = view.tile
+        self.mesh_job = view.tiles, path, None
         self.update_mesh_panel()
+        payload = view.tile_payload(path)
+        if payload is None:
+            self.mesh_prepare.load(path)
+        else:
+            self.start_mesh_worker(payload)
+
+    def start_mesh_worker(self, payload):
+        scene, path, _ = self.mesh_job
+        view = self.viewport
+        if scene is not view.tiles or path not in scene or path != payload['path']:
+            self.mesh_job = None
+            self.update_mesh_panel()
+            return
+        vertices = Path(payload['vertices'])
+        self.mesh_job = scene, path, vertices
+        self.sidebar.show_mesh_status('Starting mesh worker…')
         self.mesh_loader.run_worker(sys.executable, [
-            '-m', 'viewer.triangulation', str(view.tile['vertices']),
-            json.dumps(view.tile['info']), json.dumps(view.keys.mesh_settings),
+            '-m', 'viewer.triangulation', str(vertices),
+            json.dumps(payload['info']), json.dumps(view.keys.mesh_settings),
             '--workers', str(self.sidebar.mesh_cores.value()),
         ])
 
     def mesh_ready(self, _payload):
-        job, self.mesh_job_tile = self.mesh_job_tile, None
-        if job is self.viewport.tile:
-            self.load_cached_mesh()
+        job, self.mesh_job = self.mesh_job, None
+        view = self.viewport
+        error = None
+        if job is not None and job[0] is view.tiles and job[1] in view.tiles:
+            _, path, vertices = job
+            tile = view.tile_payload(path)
+            if tile is None or tile['vertices'] == vertices:
+                if self.load_cached_mesh(path, vertices) is None:
+                    error = 'The triangulation cache could not be read.'
+                view.update()
         self.update_mesh_panel()
-        if job is self.viewport.tile and self.viewport.mesh is None:
-            self.sidebar.mesh_status.setText('The triangulation cache could not be read.')
+        if error is not None:
+            self.sidebar.show_mesh_status(error)
 
     def mesh_failed(self, message):
-        job, self.mesh_job_tile = self.mesh_job_tile, None
+        job, self.mesh_job = self.mesh_job, None
         self.update_mesh_panel()
-        if job is self.viewport.tile:
-            self.sidebar.mesh_status.setText(message)
-            self.show_toast('Could not build the triangulation. See the sidebar for details.')
+        if job is not None and job[0] is self.viewport.tiles and job[1] in self.viewport.tiles:
+            name = Path(job[1]).name
+            self.sidebar.show_mesh_status(f'{name}: {message}')
+            self.show_toast(f'Could not build the triangulation for {name}.')
 
-    def mesh_upload_failed(self, message):
-        self.update_mesh_panel()
-        self.sidebar.mesh_status.setText(message)
-        self.show_toast('Could not display the triangulation.')
+    def mesh_upload_failed(self, path, message):
+        name = Path(path).name
+        self.statusBar().showMessage(f'{name}: {message}', 5000)
+        self.show_toast(f'Could not display the triangulation for {name}.')
 
     def toggle_faces(self):
         view = self.viewport
-        if view.mesh is None:
-            if self.mesh_job_tile is not None and self.mesh_job_tile is view.tile:
-                self.show_toast('Triangulation is still building.')
-            else:
-                self.show_toast('Build a triangulation for this tile first.')
-        elif not view.mesh[1]:
-            self.show_toast('No triangles passed the gap filters.')
-        else:
-            view.set_faces(not view.show_faces)
+        view.set_faces(not view.show_faces)
+        if self.mesh_job is None:
             self.update_mesh_panel()
 
     def refresh_view(self):
         if self.georef is None:
             return
         view = self.viewport
-        self.sidebar.overview.set_view(view.camera, view.view_matrix())
+        view.update_neighborhood()
+        self.refresh_overview()
+        self.load_next_neighbor()
         self.show_coordinates()
+
+    def refresh_overview(self):
+        view = self.viewport
+        in_view = tuple(path for path in view.drawn_tiles if path in view.wanted_tiles)
+        radius = view.tile_edge if len(view.tiles) > 1 else None
+        self.sidebar.overview.set_view(view.camera, view.view_matrix(), in_view, radius)
 
     def show_coordinates(self):
         view = self.viewport
@@ -1238,16 +1748,27 @@ class TerrainWindow(QMainWindow):
         rows = coordinate_rows(view.camera, self.georef, point, is_center, view.camera.vantage())
         self.sidebar.show_coordinates(rows)
 
-    def jump_to_point(self, text):
+    def cancel_point_jump(self):
+        self.jump_waiting = None
         if self.jump_future is not None:
             self.jump_future.cancel()
             self.jump_future = None
+
+    def reset_view_picks(self):
+        for future in (self.future, self.center_future):
+            if future is not None:
+                future.cancel()
+        self.future = self.request = self.picked = self.hover_kind = None
+        self.center_future = self.center_request = None
+
+    def jump_to_point(self, text):
+        self.cancel_point_jump()
         try:
             lon, lat = parse_wgs84(text)
         except ValueError as error:
             self.show_toast(str(error))
             return
-        if self.picker is None:
+        if self.georef is None:
             self.show_toast('Open a point cloud before jumping.')
             return
         if self.georef.transform is None:
@@ -1255,23 +1776,38 @@ class TerrainWindow(QMainWindow):
             return
         xy = self.georef.local_xy(lon, lat)
         view = self.viewport
-        bounds = view.tile['info']['bounds']
-        origin = self.georef.origin[:2]
-        if xy is None or np.any(xy < bounds[:2] - origin) or np.any(xy > bounds[3:5] - origin):
+        paths = [] if xy is None else [
+            path for path, tile in view.tiles.items()
+            if np.all(np.abs(xy - tile['shift'][:2]) <= tile['extents'][:2] / 2)]
+        if not paths:
             self.show_toast('Point is outside the point cloud.')
             return
 
-        picker = self.picker
+        path = min(paths, key=lambda path: np.linalg.norm(xy - view.tiles[path]['shift'][:2]))
+        payload = view.tile_payload(path)
+        if payload is not None:
+            picker = payload.get('picker') or PointPicker(
+                payload['vertices'], payload['info'], payload['blocks'], ())
+            self.start_jump(path, xy, picker)
+        else:
+            self.jump_waiting = path, xy
+            view.failed_tiles.discard(path)
+            self.load_next_neighbor()
+
+    def start_jump(self, path, xy, picker):
+        view = self.viewport
+        shift = view.tiles[path]['shift']
+        scene = view.scene_picker()
         eye = view.camera.vantage().copy()
-        size, matrix, hidden = view.pixel_size(), view.view_matrix(), view.pick_hidden
+        size, matrix, hidden = view.pixel_size(), view.view_matrix(), view.hidden
         radius = view.pixel_radius(view.keys.navigation_center_radius, size)
-        fallback_distance = max(float(np.linalg.norm(eye)), 2 * view.camera.near)
+        fallback_distance = max(float(np.linalg.norm(eye - view.camera.center)), 2 * view.camera.near)
 
         def find_destination():
-            target = picker.nearest_xy(xy)
-            center = picker.pick_center(matrix, size, hidden, eye, radius)
+            target = picker.nearest_xy(xy - shift[:2])
+            center = scene.pick_center(matrix, size, hidden, eye, radius)
             distance = fallback_distance if center is None else float(np.linalg.norm(eye - center))
-            return target, distance
+            return target + shift, distance
 
         self.jump_future = self.pick_worker.submit(find_destination)
 
@@ -1283,16 +1819,12 @@ class TerrainWindow(QMainWindow):
         view = self.viewport
         view.camera.jump_to(target, distance)
         view.orbit_pivot = None
-        for future in (self.future, self.center_future):
-            if future is not None:
-                future.cancel()
-        self.future = self.request = self.picked = None
-        self.center_future = self.center_request = None
+        self.reset_view_picks()
         view.setFocus()
         view.change_view()
 
     def select_point(self, position):
-        if self.picker is None:
+        if self.georef is None:
             return
         view = self.viewport
         dpr = view.devicePixelRatioF()
@@ -1300,9 +1832,9 @@ class TerrainWindow(QMainWindow):
         radius = view.pixel_radius(view.keys.selection_radius, size)
         pixel = (position.x() * dpr + .5, position.y() * dpr + .5)
         self.click_id = object()
-        self.click_request = (view.view_matrix(), size, pixel, view.pick_hidden, radius)
+        self.click_request = (view.scene_picker(), view.view_matrix(), size, pixel, view.hidden, radius)
         self.details_pending = None
-        view.selected_vertex = None
+        view.selected_vertex = view.selected_path = None
         view.update()
         self.sidebar.show_selection('Finding the nearest point…')
         self.update_selection()
@@ -1311,24 +1843,30 @@ class TerrainWindow(QMainWindow):
         view = self.viewport
         if self.click_future is not None and self.click_future.done():
             if self.click_future_id is self.click_id:
-                vertex = self.click_future.result()
-                if vertex is None or self.picker.points['classification'][vertex] in view.pick_hidden:
+                hit = self.click_future.result()
+                if (hit is None or hit[0]['path'] not in view.wanted_tiles or
+                        (hit[0]['path'] not in view.drawn_faces and
+                         hit[0]['picker'].points['classification'][hit[1]] in view.hidden)):
                     self.sidebar.show_selection(f'No visible point within {view.keys.selection_radius:g} px.')
                 else:
+                    tile, vertex = hit
                     view.selected_vertex = vertex
+                    view.selected_path = tile['path']
                     view.update()
-                    row = int(view.tile['source_rows'][vertex])
-                    self.details_pending = self.click_id, row
+                    row = int(tile['source_rows'][vertex])
+                    self.details_pending = self.click_id, tile, row
                     self.sidebar.show_selection('Reading the selected point…')
             self.click_future = None
         if self.click_future is None and self.click_request is not None:
             self.click_future_id = self.click_id
-            self.click_future = self.pick_worker.submit(self.picker.select, *self.click_request)
+            scene, *args = self.click_request
+            self.click_future = self.pick_worker.submit(scene.select, *args)
             self.click_request = None
         if self.details_request is None and self.details_pending is not None:
-            self.details_request, self.details_pending = self.details_pending, None
-            _, row = self.details_request
-            self.details_loader.load(view.tile['path'], row, view.tile['source_version'])
+            click_id, tile, row = self.details_pending
+            self.details_pending = None
+            self.details_request = click_id, row
+            self.details_loader.load(tile['path'], row, tile['source_version'])
 
     def show_point_details(self, payload):
         click_id, row = self.details_request
@@ -1365,10 +1903,12 @@ class TerrainWindow(QMainWindow):
         view = self.viewport
         size = view.pixel_size()
         pointer = view.pointer
-        hidden = view.pick_hidden
-        kind = (pointer is None, hidden)
+        hidden = view.hidden
+        residents = tuple((payload['path'], payload['path'] in view.drawn_faces)
+                          for payload in view.resident_tiles())
+        kind = (pointer is None, hidden, residents)
         matrix = view.view_matrix()
-        view_key = (matrix.tobytes(), size, hidden, view.camera.fit_count)
+        view_key = (matrix.tobytes(), size, hidden, view.camera.fit_count, residents)
         changed = self.hover_kind != kind
         if changed:
             self.hover_kind = kind
@@ -1385,10 +1925,10 @@ class TerrainWindow(QMainWindow):
             self.center_request = view_key
             radius = view.pixel_radius(view.keys.navigation_center_radius, size)
             self.center_future = self.pick_worker.submit(
-                self.picker.pick_center, matrix, size, hidden, view.camera.vantage().copy(), radius)
+                view.scene_picker().pick_center, matrix, size, hidden, view.camera.vantage().copy(), radius)
 
         if self.future is not None and self.future.done():
-            if pointer is not None and self.request[2:4] == view_key[2:]:
+            if pointer is not None and self.request[2:5] == view_key[2:]:
                 self.picked = self.future.result()
                 changed = True
             self.future = None
@@ -1402,14 +1942,17 @@ class TerrainWindow(QMainWindow):
             if request != self.request:
                 self.request = request
                 self.future = self.pick_worker.submit(
-                    self.picker.pick, matrix, size, pixel, hidden, point_size)
+                    view.scene_picker().pick, matrix, size, pixel, hidden, point_size)
         if changed:
             self.show_coordinates()
 
     def closeEvent(self, event):
         self.loader.stop()
+        self.catalog_loader.stop()
+        self.neighbor_loader.stop()
         self.details_loader.stop()
         self.mesh_loader.stop()
+        self.mesh_prepare.stop()
         if self.pick_worker is not None:
             self.pick_timer.stop()
             self.fps_timer.stop()
