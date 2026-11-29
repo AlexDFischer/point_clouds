@@ -219,7 +219,7 @@ class PointPicker:
                         & ~hidden_mask[records['classification']])
                 dx, dy = px - x, py - y
                 if radius is not None:
-                    keep &= (np.abs(dx) <= radius) & (np.abs(dy) <= radius)
+                    keep &= dx**2 + dy**2 <= radius**2
                 if circle_limit is not None:
                     keep &= dx**2 + dy**2 <= circle_limit
                 selected = xyz[keep]

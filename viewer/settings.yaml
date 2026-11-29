@@ -42,33 +42,39 @@ keys:
 # Maximum distance from a left click to a point in screen pixels.
 selection_radius_px: 10
 
+# Startup diameter of the circles in Points view, in screen pixels (1 to 64).
+point_size_px: 3
+
 # Prefer the nearest return to the vantage within this many pixels of screen center.
 navigation_center_radius_px: 10
 
 # Terrain builds candidate triangles in XY, using the lowest measured Z when
-# returns share the same XY. LAS classification plays no role. A face is kept
-# only if all three edges pass both length tests below and its XY circumcircle
-# passes the radius test. Rejected faces leave open gaps.
+# returns share the same XY. LAS classification plays no role. The first
+# pass tests full 3D edge lengths. The second can add steep triangles that
+# pass the same limits in XY, touch an open edge, and leave at most two
+# faces on every edge. Both passes apply the XY circumradius test.
 # Restart Terrain after editing. Each combination of settings has its own cache.
 triangulation:
-  # Hard upper limit on each edge's 3D length, including elevation change.
+  # Hard upper limit on each edge's 3D length in pass 1 and horizontal
+  # length in pass 2. Pass 2 can bridge large Z changes over short XY spans.
   # Terrain uses the source XYZ numbers directly. On a meter-based tile,
   # 2.0 means 2 meters. On a foot-based tile, it means 2 feet.
   # This also caps the XY circumradius, the radius of the circle through
   # the triangle's three corners as seen from above. A long, skinny triangle
   # can fail this test even when all its edges are short enough.
-  # Lower this to prevent faces spanning wider gaps or steep height jumps.
-  # Raise it to allow wider spans, subject to the local spacing test below.
-  max_edge_length: 5.0
+  # Lower this to leave wider gaps open and restrict the horizontal reach
+  # of cliff faces. Raise it to allow wider spans, subject to the local test.
+  max_edge_length: 2.0
 
   # Local limit = this multiplier times the smaller of the two endpoints'
-  # spacing estimates. Terrain compares that limit to the edge's 3D length.
+  # spacing estimates. Terrain compares that limit to the edge's 3D length
+  # on the first pass and its horizontal length on the steep-face pass.
   # For example, if the endpoints have spacings of 0.25 and 0.40 meters,
   # 1.8 allows an edge up to 0.45 meters, provided it also passes the hard cap.
   # Use 1.0 or higher. Lower values leave more gaps, especially where a dense
   # patch borders a sparse patch. Raise this first if small gaps are too common
   # and you want to keep the same maximum span.
-  edge_spacing_ratio: 10
+  edge_spacing_ratio: 5
 
   # Positive integer. At each endpoint, Terrain measures XY distances to
   # this many nearest distinct XY positions (excluding the endpoint) and
@@ -87,7 +93,7 @@ triangulation:
 class_colors:
   0: "#a2afb8"   # Never classified
   1: "#c4ced8"   # Unclassified
-  2: "#d7b97b"   # Ground
+  2: "#895129"   # Ground
   3: "#a3d891"   # Low vegetation
   4: "#66ca82"   # Medium vegetation
   5: "#218f6a"   # High vegetation

@@ -4,6 +4,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import hashlib
+from heapq import heapify, heappop, heappush
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ from .spatial_tiles import GRID, block_ids
 from .viewer_config import mesh_settings
 
 FACE = np.dtype(('<u4', 3))
+FACE_BATCH = 250_000
 
 
 def available_cores():
@@ -47,7 +49,7 @@ def block_results(build_block, workers):
 
 def mesh_path(vertices, settings):
     key = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:16]
-    return vertices.with_suffix(f'.mesh-v2-{key}.bin')
+    return vertices.with_suffix(f'.mesh-v3-{key}.bin')
 
 
 def cached_mesh(faces):
@@ -60,6 +62,74 @@ def cached_mesh(faces):
     except (OSError, ValueError, KeyError, IndexError):
         pass
     return None
+
+
+def edge_keys(faces):
+    """Pack each undirected edge into a single key using the global vertex indices."""
+    other = np.roll(faces, -1, axis=1)
+    lower = np.minimum(faces, other).astype(np.uint64)
+    return ((lower << 32) | np.maximum(faces, other)).ravel()
+
+
+def grow_steep_faces(points, smooth, steep):
+    """Accept steep triangles from the tile-wide boundary in priority order."""
+    added = np.zeros(len(steep), dtype=bool)
+    if not len(smooth) or not len(steep):
+        return added
+
+    keys = edge_keys(steep)
+    order = np.argsort(keys, kind='stable')
+    ordered = keys[order]
+    starts = np.r_[0, np.flatnonzero(ordered[1:] != ordered[:-1]) + 1, len(keys)]
+    unique = ordered[starts[:-1]]
+    edge_ids = np.empty(len(keys), dtype=np.intp)
+    edge_ids[order] = np.repeat(np.arange(len(unique)), np.diff(starts))
+    edge_ids = edge_ids.reshape(-1, 3)
+    del keys, ordered
+
+    # Count only edges that a steep candidate could attach to.
+    uses = np.zeros(len(unique), dtype=np.uint32)
+    for start in range(0, len(smooth), FACE_BATCH):
+        keys = edge_keys(smooth[start:start + FACE_BATCH])
+        indices = np.minimum(np.searchsorted(unique, keys), len(unique) - 1)
+        np.add.at(uses, indices[unique[indices] == keys], 1)
+
+    counts = uses[edge_ids]
+    queued = np.any(counts == 1, axis=1) & np.all(counts < 2, axis=1)
+    del counts
+    if not queued.any():
+        return added
+
+    span = np.empty(len(steep))
+    rise = np.empty_like(span)
+    for start in range(0, len(steep), FACE_BATCH):
+        batch = slice(start, start + FACE_BATCH)
+        xyz = points[steep[batch]].astype(np.float64)
+        xy = xyz[:, :, :2]
+        span[batch] = ((xy - np.roll(xy, -1, axis=1))**2).sum(axis=2).max(axis=1)
+        rise[batch] = np.ptp(xyz[:, :, 2], axis=1)
+    a, b, c = np.sort(steep, axis=1).T
+    priority = np.lexsort((c, b, a, rise, span))
+    rank = np.empty_like(priority)
+    rank[priority] = np.arange(len(priority))
+    frontier = rank[queued].tolist()
+    heapify(frontier)
+
+    while frontier:
+        face = priority[heappop(frontier)]
+        edges = edge_ids[face]
+        a, b, c = edges
+        if uses[a] >= 2 or uses[b] >= 2 or uses[c] >= 2:
+            continue
+        added[face] = True
+        for edge in edges:
+            uses[edge] += 1
+            if uses[edge] == 1:
+                for neighbor in order[starts[edge]:starts[edge + 1]] // 3:
+                    if not queued[neighbor]:
+                        queued[neighbor] = True
+                        heappush(frontier, int(rank[neighbor]))
+    return added
 
 
 def build_mesh(vertices, info, settings, progress=lambda count, total: None, *, workers=1):
@@ -88,6 +158,7 @@ def build_mesh(vertices, info, settings, progress=lambda count, total: None, *, 
     jitter = 1e-10 * max(1., float(np.max(grid_high - grid_low)))
     occupied = offsets[1:] > offsets[:-1]
     face_offsets = np.zeros(GRID * GRID + 1, dtype=np.int64)
+    steep_offsets = np.zeros_like(face_offsets)
     face_low = np.full((GRID * GRID, 3), np.inf, dtype=np.float32)
     face_high = np.full_like(face_low, -np.inf)
 
@@ -106,34 +177,66 @@ def build_mesh(vertices, info, settings, progress=lambda count, total: None, *, 
             return None
         ids = np.concatenate(indices)
         xyz = points[ids].astype(np.float64)
-        triangles = chunk_triangles(xyz, ids, grid_low, grid_spacing, cell, settings,
-                                    jitter, Delaunay, QhullError, cKDTree)
-        if not len(triangles):
-            return None
-        used = xyz[triangles.ravel()]
-        return ids[triangles].astype('<u4'), used.min(axis=0), used.max(axis=0)
+        smooth, steep = chunk_triangles(xyz, ids, grid_low, grid_spacing, cell, settings,
+                                         jitter, Delaunay, QhullError, cKDTree)
+        return ids[smooth].astype('<u4'), ids[steep].astype('<u4')
 
     with tempfile.TemporaryDirectory(dir=vertices.parent, prefix='.mesh-') as folder:
         staged_faces = Path(folder) / 'faces'
+        staged_steep = Path(folder) / 'steep'
         staged_index = Path(folder) / 'index.npz'
-        with staged_faces.open('wb') as output, closing(block_results(build_block, workers)) as blocks:
+        total = GRID * GRID + 1
+        with (
+            staged_faces.open('wb') as output,
+            staged_steep.open('wb') as candidates,
+            closing(block_results(build_block, workers)) as blocks,
+        ):
             for cell, result in enumerate(blocks):
-                count = 0
+                smooth_count = steep_count = 0
                 if result is not None:
-                    triangles, face_low[cell], face_high[cell] = result
-                    triangles.tofile(output)
-                    count = len(triangles)
-                face_offsets[cell + 1] = face_offsets[cell] + count
-                progress(cell + 1, GRID * GRID)
+                    smooth, steep = result
+                    smooth_count, steep_count = len(smooth), len(steep)
+                    if smooth_count:
+                        smooth.tofile(output)
+                        used = points[smooth.ravel()]
+                        face_low[cell], face_high[cell] = used.min(axis=0), used.max(axis=0)
+                    if steep_count:
+                        steep.tofile(candidates)
+                face_offsets[cell + 1] = face_offsets[cell] + smooth_count
+                steep_offsets[cell + 1] = steep_offsets[cell] + steep_count
+                progress(cell + 1, total)
+        if face_offsets[-1] and steep_offsets[-1]:
+            smooth = np.memmap(staged_faces, mode='r', dtype=FACE, shape=(face_offsets[-1],))
+            steep = np.memmap(staged_steep, mode='r', dtype=FACE, shape=(steep_offsets[-1],))
+            added = grow_steep_faces(points, smooth, steep)
+            if added.any():
+                staged_faces = Path(folder) / 'combined'
+                merged_offsets = np.zeros_like(face_offsets)
+                with staged_faces.open('wb') as output:
+                    for cell in range(GRID * GRID):
+                        start, stop = face_offsets[cell:cell + 2]
+                        wall_slice = slice(steep_offsets[cell], steep_offsets[cell + 1])
+                        wall = steep[wall_slice][added[wall_slice]]
+                        smooth[start:stop].tofile(output)
+                        if len(wall):
+                            wall.tofile(output)
+                            used = points[wall.ravel()]
+                            face_low[cell] = np.minimum(face_low[cell], used.min(axis=0))
+                            face_high[cell] = np.maximum(face_high[cell], used.max(axis=0))
+                        merged_offsets[cell + 1] = merged_offsets[cell] + stop - start + len(wall)
+                face_offsets = merged_offsets
+            del smooth, steep
         np.savez(staged_index, offsets=face_offsets, low=face_low, high=face_high)
         os.replace(staged_faces, faces)
         os.replace(staged_index, index_path)
+        progress(total, total)
     return faces, int(face_offsets[-1])
 
 
 def chunk_triangles(xyz, ids, grid_low, grid_spacing, cell, settings, jitter, delaunay, qhull_error, tree):
+    empty = np.empty((0, 3), dtype=np.intp)
     if len(xyz) < 3:
-        return ()
+        return empty, empty
     x, y, z = xyz.T
     order = np.lexsort((ids, z, y, x))
     ordered_xy = xyz[order, :2]
@@ -141,7 +244,7 @@ def chunk_triangles(xyz, ids, grid_low, grid_spacing, cell, settings, jitter, de
     unique = order[np.r_[True, np.any(ordered_xy[1:] != ordered_xy[:-1], axis=1)]]
     xy = xyz[unique, :2]
     if len(xy) < 3:
-        return ()
+        return empty, empty
 
     # Use the same tiny perturbation for a vertex in every block to break cocircular ties.
     keys = ids[unique].astype(np.uint64) + np.uint64(0x9e3779b97f4a7c15)
@@ -154,26 +257,27 @@ def chunk_triangles(xyz, ids, grid_low, grid_spacing, cell, settings, jitter, de
         triangles = delaunay(shifted).simplices
     except qhull_error:
         if np.linalg.matrix_rank(xy - xy[0]) < 2:
-            return ()
+            return empty, empty
         raise
     centroids = xy[triangles].mean(axis=1)
     triangles = triangles[block_ids(centroids, grid_low, grid_spacing) == cell]
     if not len(triangles):
-        return ()
+        return empty, empty
 
     max_edge = settings['max_edge_length']
     ratio = settings['edge_spacing_ratio']
     vertices = xyz[unique[triangles]]
     edges = np.roll(vertices, -1, axis=1) - vertices
-    lengths_sq = np.sum(edges**2, axis=2)
+    horizontal_sq = np.sum(edges[:, :, :2]**2, axis=2)
+    lengths_sq = horizontal_sq + edges[:, :, 2]**2
     area_twice = np.abs(edges[:, 0, 0] * edges[:, 1, 1] - edges[:, 0, 1] * edges[:, 1, 0])
     # Circumradius in XY is abc / (2 * twice the triangle area).
-    circum_numerator = np.prod(np.sum(edges[:, :, :2]**2, axis=2), axis=1)
+    circum_numerator = np.prod(horizontal_sq, axis=1)
     keep = ((area_twice > 0) & (circum_numerator <= (2 * max_edge * area_twice)**2)
-            & np.all(lengths_sq <= max_edge**2, axis=1))
-    triangles, lengths_sq = triangles[keep], lengths_sq[keep]
+            & np.all(horizontal_sq <= max_edge**2, axis=1))
+    triangles, lengths_sq, horizontal_sq = triangles[keep], lengths_sq[keep], horizontal_sq[keep]
     if not len(triangles):
-        return ()
+        return empty, empty
 
     # Query only as far as needed to determine whether an edge under the absolute cap passes.
     limit = max_edge / ratio
@@ -184,8 +288,10 @@ def chunk_triangles(xyz, ids, grid_low, grid_spacing, cell, settings, jitter, de
     distances, _ = tree(xy).query(xy, k=ranks, distance_upper_bound=limit)
     spacing = np.mean(np.minimum(distances, limit), axis=1)
     scales = spacing[triangles]
-    edge_limits = ratio * np.minimum(scales, np.roll(scales, -1, axis=1))
-    return unique[triangles[np.all(lengths_sq <= edge_limits**2, axis=1)]]
+    edge_limits = np.minimum(max_edge, ratio * np.minimum(scales, np.roll(scales, -1, axis=1)))**2
+    horizontal_ok = np.all(horizontal_sq <= edge_limits, axis=1)
+    smooth = horizontal_ok & np.all(lengths_sq <= edge_limits, axis=1)
+    return unique[triangles[smooth]], unique[triangles[horizontal_ok & ~smooth]]
 
 
 def main():

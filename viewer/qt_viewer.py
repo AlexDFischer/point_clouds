@@ -1,4 +1,5 @@
 """Qt window, controls, and event loop for the GPU point-cloud viewport."""
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from importlib.util import find_spec
 import json
@@ -43,13 +44,14 @@ from .coordinates import PointPicker, TileCoordinates, parse_wgs84
 from .las_header import LAS_PATTERNS, point_cloud_path
 from .lidar_classes import class_label, format_share, palette_with_overrides
 from .minimap import overview_frame, view_footprint
-from .native_viewer import Camera, Renderer, REPO_DIR, SETTINGS_PATH, benchmark_tile, coordinate_rows
+from .native_viewer import DEFAULT_POINT_SIZE, Camera, Renderer, REPO_DIR, SETTINGS_PATH, benchmark_tile, coordinate_rows
 from .spatial_tiles import Blocks, source_row_dtype, source_rows_path
 from .triangulation import available_cores, cached_mesh, mesh_path
 from .viewer_config import default_tile, mesh_settings, read_settings, sidebar_sections
 
 
 class ViewerSettings:
+    MAX_POINT_SIZE = 64
     LOOK = ('look_left', 'look_right', 'look_up', 'look_down')
     MOVEMENT = (
         'forward', 'backward', 'horizontal_forward', 'horizontal_backward',
@@ -102,6 +104,9 @@ class ViewerSettings:
             raise ValueError(f'{path.name}: {error}') from error
         self.selection_radius = self.read_radius(content, path, 'selection_radius_px')
         self.navigation_center_radius = self.read_radius(content, path, 'navigation_center_radius_px')
+        self.point_size = content.get('point_size_px', DEFAULT_POINT_SIZE)
+        if type(self.point_size) is not int or not 1 <= self.point_size <= self.MAX_POINT_SIZE:
+            raise ValueError(f'{path.name}: point_size_px must be an integer from 1 to {self.MAX_POINT_SIZE}.')
         self.sidebar_sections = sidebar_sections(content, path)
         self.mesh_settings = mesh_settings(content, path.name)
 
@@ -326,11 +331,20 @@ class Sidebar(QScrollArea):
         self.table.itemChanged.connect(self.class_changed)
         self.table.cellClicked.connect(self.class_clicked)
         class_layout.addWidget(self.table)
+        point_options = QFormLayout()
+        self.point_size = QSpinBox()
+        self.point_size.setRange(1, keys.MAX_POINT_SIZE)
+        self.point_size.setValue(keys.point_size)
+        self.point_size.setSuffix(' px')
+        point_options.addRow('Point diameter', self.point_size)
+        class_layout.addLayout(point_options)
 
         overview = SidebarSection('Tile overview')
         map_layout = QVBoxLayout(overview.body)
         self.overview = TileOverview()
         map_layout.addWidget(self.overview)
+        self.fps_label = QLabel('FPS —')
+        map_layout.addWidget(self.fps_label)
 
         coordinates = SidebarSection('Coordinates')
         self.coordinate_layout = QFormLayout(coordinates.body)
@@ -429,7 +443,7 @@ class Sidebar(QScrollArea):
             (keys.label('copy_coordinate'), 'Copy selected coordinate'),
             (keys.label('fit_view', 'top_view'), 'Fit / top view'),
             (keys.label('cycle_colors', 'ground_only'), 'Color / ground only'),
-            (keys.label('cycle_point_size'), 'Point size'),
+            (keys.label('cycle_point_size'), 'Cycle point diameter presets'),
             (keys.label('open_file'), 'Open point cloud'),
             (keys.label('close'), 'Close'),
         ]:
@@ -568,6 +582,7 @@ class TerrainViewport(QOpenGLWidget):
     benchmark_finished = Signal(int)
     point_clicked = Signal(object)
     mesh_failed = Signal(str)
+    point_size_changed = Signal(int)
 
     def __init__(self, keys, benchmark_frames=None):
         super().__init__()
@@ -582,13 +597,17 @@ class TerrainViewport(QOpenGLWidget):
         self.orbit_pivot = None
         self.pointer = self.drag_origin = None
         self.left_press = self.selected_vertex = None
-        self.mode, self.point_size = 1, 1
+        self.mode, self.point_size = 1, keys.point_size
         self.hidden = self.applied_hidden = frozenset()
         self.benchmark_frames = benchmark_frames
         self.frame_timer = QTimer(self, interval=8)
         self.frame_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.frame_timer.timeout.connect(self.move)
         self.last_move = 0.
+        self.frame_painted = False
+        self.presented_frames = deque(maxlen=512)
+        if not benchmark_frames:
+            self.frameSwapped.connect(self.record_presented_frame)
 
     def initializeGL(self):
         try:
@@ -621,6 +640,9 @@ class TerrainViewport(QOpenGLWidget):
         ratio = self.devicePixelRatioF()
         return min(logical_radius, math.hypot(*size) / ratio) * ratio
 
+    def point_size_pixels(self):
+        return max(1, round(self.point_size * self.devicePixelRatioF()))
+
     def view_matrix(self):
         width, height = self.pixel_size()
         return self.camera.matrix(width/height)
@@ -650,13 +672,15 @@ class TerrainViewport(QOpenGLWidget):
             vertices, info, blocks = payload['vertices'], payload['info'], payload['blocks']
             try:
                 if self.benchmark_frames:
-                    benchmark_tile(self.renderer, width, height, vertices, info, blocks, self.benchmark_frames)
+                    benchmark_tile(self.renderer, width, height, vertices, info, blocks, self.benchmark_frames,
+                                   point_size=self.point_size_pixels())
                     self.benchmark_finished.emit(0)
                     return
 
                 recovering_context = payload is self.tile
                 self.renderer.upload(vertices, info, blocks, count_classes=True)
                 if not recovering_context:
+                    self.presented_frames.clear()
                     self.camera = Camera(info, width/height)
                     self.orbit_pivot = None
                     self.tile = payload
@@ -683,8 +707,30 @@ class TerrainViewport(QOpenGLWidget):
                 self.set_faces(False)
                 self.mesh_failed.emit(str(error))
         matrix = self.view_matrix() if self.camera is not None else None
-        self.renderer.draw(width, height, matrix, self.mode, self.point_size,
+        self.renderer.draw(width, height, matrix, self.mode, self.point_size_pixels(),
                            self.selected_vertex, self.devicePixelRatioF(), faces=self.show_faces)
+        self.frame_painted = matrix is not None
+
+    def record_presented_frame(self):
+        # Qt can swap the window for sidebar updates without repainting the scene.
+        if self.frame_painted:
+            self.presented_frames.append(perf_counter())
+            self.frame_painted = False
+
+    def fps_text(self):
+        if self.camera is None:
+            return 'FPS —'
+        frames = self.presented_frames
+        now = perf_counter()
+        moving = self.frame_timer.isActive() or self.drag_origin is not None
+        if not frames or (not moving and now - frames[-1] >= 1):
+            frames.clear()
+            return 'FPS · Idle'
+        while len(frames) > 2 and frames[1] <= now - 1:
+            frames.popleft()
+        if len(frames) < 2 or frames[-1] <= frames[0]:
+            return 'FPS —'
+        return f'{(len(frames) - 1) / (frames[-1] - frames[0]):.1f} FPS'
 
     def resizeGL(self, width, height):
         self.view_changed.emit()
@@ -703,6 +749,12 @@ class TerrainViewport(QOpenGLWidget):
     def set_orbit(self, enabled):
         self.orbit_enabled = enabled
         self.orbit_pivot = None
+
+    def set_point_size(self, size):
+        if self.point_size != size:
+            self.point_size = size
+            self.point_size_changed.emit(size)
+            self.update()
 
     def keyPressEvent(self, event):
         chord = event.keyCombination().toCombined()
@@ -734,7 +786,9 @@ class TerrainViewport(QOpenGLWidget):
             event.accept()
             return
         elif action == 'cycle_point_size':
-            self.point_size = self.point_size % 3 + 1
+            self.set_point_size(1 if self.point_size >= 3 else self.point_size + 1)
+            event.accept()
+            return
         else:
             super().keyPressEvent(event)
             return
@@ -948,11 +1002,15 @@ class TerrainWindow(QMainWindow):
             self.viewport.point_clicked.connect(self.select_point)
             self.viewport.view_changed.connect(self.refresh_view)
             self.viewport.color_changed.connect(self.sidebar.set_mode)
+            self.sidebar.point_size.valueChanged.connect(self.viewport.set_point_size)
+            self.viewport.point_size_changed.connect(self.sidebar.point_size.setValue)
             self.viewport.ground_requested.connect(self.sidebar.toggle_ground)
             self.sidebar.hidden_changed.connect(self.viewport.set_hidden)
             self.pick_worker = ThreadPoolExecutor(max_workers=3)
             self.pick_timer = QTimer(self, interval=80)
             self.pick_timer.timeout.connect(self.update_pick)
+            self.fps_timer = QTimer(self, interval=500)
+            self.fps_timer.timeout.connect(self.update_fps)
 
         self.loader.progress.connect(self.load_progress)
         self.loader.ready.connect(self.prepared)
@@ -960,6 +1018,11 @@ class TerrainWindow(QMainWindow):
         self.viewport.load_failed.connect(self.load_failed)
         QTimer.singleShot(0, lambda: self.open_file(args.tile))
         QTimer.singleShot(1500, self.check_context)
+
+    def update_fps(self):
+        text = self.viewport.fps_text()
+        if text != self.sidebar.fps_label.text():
+            self.sidebar.fps_label.setText(text)
 
     def show_toast(self, message):
         self.toast.setText(message)
@@ -1061,6 +1124,8 @@ class TerrainWindow(QMainWindow):
         self.progress.hide()
         self.viewport.setFocus()
         self.pick_timer.start()
+        self.fps_timer.start()
+        self.update_fps()
         self.refresh_view()
 
     def load_cached_mesh(self):
@@ -1105,7 +1170,9 @@ class TerrainWindow(QMainWindow):
 
     def update_mesh_progress(self, done, total):
         if self.mesh_job_tile is self.viewport.tile:
-            self.sidebar.mesh_status.setText(f'Triangulating tile · {done:,} / {total:,} blocks')
+            status = (f'Triangulating tile · {done:,} / {total - 1:,} blocks' if done < total - 1
+                      else 'Connecting steep faces…')
+            self.sidebar.mesh_status.setText(status)
             self.sidebar.mesh_progress.setRange(0, total)
             self.sidebar.mesh_progress.setValue(done)
 
@@ -1330,11 +1397,12 @@ class TerrainWindow(QMainWindow):
         if pointer is not None and self.future is None:
             dpr = view.devicePixelRatioF()
             pixel = (pointer.x()*dpr+.5, pointer.y()*dpr+.5)
-            request = (*view_key, pixel, view.point_size)
+            point_size = view.point_size_pixels()
+            request = (*view_key, pixel, point_size)
             if request != self.request:
                 self.request = request
                 self.future = self.pick_worker.submit(
-                    self.picker.pick, matrix, size, pixel, hidden, view.point_size)
+                    self.picker.pick, matrix, size, pixel, hidden, point_size)
         if changed:
             self.show_coordinates()
 
@@ -1344,6 +1412,7 @@ class TerrainWindow(QMainWindow):
         self.mesh_loader.stop()
         if self.pick_worker is not None:
             self.pick_timer.stop()
+            self.fps_timer.stop()
             self.pick_worker.shutdown(wait=False, cancel_futures=True)
         if self.georef is not None:
             self.georef.close()

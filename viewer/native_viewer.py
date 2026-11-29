@@ -20,6 +20,7 @@ from .viewer_config import headless_default_tile
 VIEWER_DIR = Path(__file__).resolve().parent
 REPO_DIR = VIEWER_DIR.parent
 SETTINGS_PATH = VIEWER_DIR / 'settings.yaml'
+DEFAULT_POINT_SIZE = 3
 
 # Only the SDL functions needed to create a window, context, and handle input.
 def init_sdl(hidden):
@@ -93,15 +94,28 @@ void main() {
 }
 '''
 FRAGMENT_SHADER = b'''#version 120
+uniform int mode;
+uniform int roundPoints;
 varying vec3 color;
-void main() { gl_FragColor = vec4(color, 1.0); }
+void main() {
+    if (roundPoints != 0 && mode < 3) {
+        vec2 offset = gl_PointCoord - vec2(0.5);
+        if (dot(offset, offset) > 0.25)
+            discard;
+    }
+    gl_FragColor = vec4(color, 1.0);
+}
 '''
 MESH_VERTEX_SHADER = b'''#version 120
 attribute vec3 xyz;
+attribute float classification;
 uniform mat4 camera;
+uniform sampler2D classPalette;
 varying vec3 position;
 void main() {
     position = xyz;
+    vec4 color = texture2D(classPalette, vec2((classification + 0.5) / 256.0, 0.5));
+    gl_FrontColor = gl_BackColor = color;
     gl_Position = camera * vec4(xyz, 1.0);
 }
 '''
@@ -112,9 +126,24 @@ void main() {
     if (normal.z < 0.0)
         normal = -normal;
     float shade = 0.32 + 0.68 * max(0.0, dot(normal, normalize(vec3(-0.45, 0.55, 0.75))));
-    gl_FragColor = vec4(shade * vec3(0.88, 0.84, 0.75), 1.0);
+    gl_FragColor = vec4(shade * gl_Color.rgb, 1.0);
 }
 '''
+
+
+def face_color_indices(faces, point_classes, rarity_rank):
+    """Put each face's winning class on its final vertex, preserving winding."""
+    classes = point_classes[faces]
+    a, b, c = classes.T
+    distinct = (a != b) & (a != c) & (b != c)
+    winner = np.full(len(faces), 2, dtype=np.int8)
+    winner[(a == b) & (a != c)] = 0
+    winner[distinct] = rarity_rank[classes[distinct]].argmin(axis=1)
+    ordered = faces.copy()
+    for index, rotation in ((0, [1, 2, 0]), (1, [2, 0, 1])):
+        mask = winner == index
+        ordered[mask] = faces[mask][:, rotation]
+    return ordered
 
 
 class Renderer:
@@ -140,6 +169,7 @@ class Renderer:
             ('VertexAttribPointer', None, [u,i,u,C.c_ubyte,i,p]),
             ('Viewport', None, [i,i,i,i]), ('ClearColor', None, [f,f,f,f]),
             ('Clear', None, [u]), ('Enable', None, [u]), ('Disable', None, [u]),
+            ('ShadeModel', None, [u]),
             ('DrawArrays', None, [u,i,i]),
             ('DrawElements', None, [u,i,u,p]),
             ('GenTextures', None, [i,p]), ('DeleteTextures', None, [i,p]),
@@ -157,12 +187,13 @@ class Renderer:
         self.program = program
         self.UseProgram(program)
         self.uniforms = {key: self.GetUniformLocation(program, key.encode()) for key in
-                         ('camera', 'elevation', 'intensityMax', 'mode', 'filterClasses', 'classPalette')}
+                         ('camera', 'elevation', 'intensityMax', 'mode', 'filterClasses', 'classPalette', 'roundPoints')}
         self.attributes = [(self.GetAttribLocation(program, name), size, kind, offset)
                            for name, size, kind, offset in
                            [(b'xyz', 3, 0x1406, 0), (b'intensity', 1, 0x1403, 12),
                             (b'classification', 1, 0x1401, 14)]]
         self.Enable(0x0b71)
+        self.Enable(0x8861)  # GL_POINT_SPRITE provides gl_PointCoord on the compatibility context.
         self.ClearColor(0.035, 0.06, 0.085, 1.0)
         self.count = 0
         self.buffer = C.c_uint()
@@ -182,7 +213,7 @@ class Renderer:
         self.ActiveTexture(0x84c0)
         self.check_error('classification palette upload')
 
-    def compile_program(self, vertex, fragment, xyz_location=None):
+    def compile_program(self, vertex, fragment, locations=()):
         program = self.CreateProgram()
         shaders = []
         try:
@@ -194,8 +225,8 @@ class Renderer:
                 self.CompileShader(shader)
                 self.check_status(shader, self.GetShaderiv, self.GetShaderInfoLog, 0x8b81)
                 self.AttachShader(program, shader)
-            if xyz_location is not None:
-                self.BindAttribLocation(program, xyz_location, b'xyz')
+            for name, location in locations:
+                self.BindAttribLocation(program, location, name)
             self.LinkProgram(program)
             self.check_status(program, self.GetProgramiv, self.GetProgramInfoLog, 0x8b82)
         except Exception:
@@ -255,6 +286,7 @@ class Renderer:
         self.DeleteBuffers(1, C.byref(self.buffer))
         self.buffer = buffer
         self.class_counts = class_counts
+        self.point_classes = points['classification']
         self.count = count
         self.blocks = blocks
         self.clear_mesh()
@@ -267,9 +299,18 @@ class Renderer:
     def upload_mesh(self, path, triangle_count, blocks):
         if not self.mesh_program:
             self.mesh_program = self.compile_program(MESH_VERTEX_SHADER, MESH_FRAGMENT_SHADER,
-                                                     xyz_location=self.attributes[0][0])
+                                                     locations=((b'xyz', self.attributes[0][0]),
+                                                                (b'classification', self.attributes[2][0])))
             self.mesh_camera = self.GetUniformLocation(self.mesh_program, b'camera')
+            self.UseProgram(self.mesh_program)
+            self.Uniform1i(self.GetUniformLocation(self.mesh_program, b'classPalette'), 1)
         faces = np.memmap(path, mode='r', dtype='<u4', shape=(triangle_count, 3))
+        counts = self.class_counts
+        if not counts.any():
+            for start in range(0, self.count, 1_000_000):
+                counts += np.bincount(self.point_classes[start:start + 1_000_000], minlength=256)
+        # The stable sort makes the lower class code win ties in the tile histogram.
+        rarity_rank = np.argsort(np.argsort(counts, kind='stable'))
         buffer = C.c_uint()
         target = 0x8893  # GL_ELEMENT_ARRAY_BUFFER
         self.GenBuffers(1, C.byref(buffer))
@@ -277,10 +318,9 @@ class Renderer:
             self.BindBuffer(target, buffer)
             self.BufferData(target, faces.nbytes, None, 0x88e4)
             self.check_error('triangle index buffer allocation')
-            chunk_bytes = 32 * 1024**2
-            for offset in range(0, faces.nbytes, chunk_bytes):
-                self.BufferSubData(target, offset, min(chunk_bytes, faces.nbytes - offset),
-                                   faces.ctypes.data + offset)
+            for first in range(0, triangle_count, 250_000):
+                colored = face_color_indices(faces[first:first + 250_000], self.point_classes, rarity_rank)
+                self.BufferSubData(target, first * 12, colored.nbytes, colored.ctypes.data)
             self.Finish()
             self.check_error('triangle index upload')
         except Exception:
@@ -311,28 +351,31 @@ class Renderer:
         self.Uniform1i(self.uniforms['filterClasses'], self.filter_classes)
         self.check_error('classification visibility update')
 
-    def draw(self, width, height, camera, mode=0, point_size=1, selected=None, pixel_ratio=1, *, faces=False):
+    def draw(self, width, height, camera, mode=0, point_size=DEFAULT_POINT_SIZE, selected=None, pixel_ratio=1, *, faces=False):
         self.Viewport(0, 0, width, height)
         self.Clear(0x4000 | 0x0100)
         if self.count and camera is not None:
             self.Enable(0x0b71)
+            self.ActiveTexture(0x84c1)
+            self.BindTexture(0x0de1, self.palette)
+            self.ActiveTexture(0x84c0)
             if faces:
                 self.UseProgram(self.mesh_program)
                 self.UniformMatrix4fv(self.mesh_camera, 1, 0, camera.ctypes.data)
                 self.BindBuffer(0x8893, self.mesh_buffer)
                 ranges = self.mesh_blocks.visible_ranges(camera)
+                self.ShadeModel(0x1d00)  # GL_FLAT takes gl_Color from the last triangle vertex.
                 for first, count in ranges:
                     self.DrawElements(0x0004, 3 * count, 0x1405, C.c_void_p(first * 12))
+                self.ShadeModel(0x1d01)  # Restore GL_SMOOTH for other draws.
                 if selected is None:
                     return sum(count for _, count in ranges)
             self.UseProgram(self.program)
-            self.ActiveTexture(0x84c1)
-            self.BindTexture(0x0de1, self.palette)
-            self.ActiveTexture(0x84c0)
             self.UniformMatrix4fv(self.uniforms['camera'], 1, 0, camera.ctypes.data)
             self.Uniform1i(self.uniforms['filterClasses'], self.filter_classes and not faces)
             if not faces:
                 self.Uniform1i(self.uniforms['mode'], mode)
+                self.Uniform1i(self.uniforms['roundPoints'], point_size > 1)
                 self.PointSize(point_size)
                 ranges = self.blocks.visible_ranges(camera)
                 for first, count in ranges:
@@ -475,13 +518,13 @@ def coordinate_rows(camera, georef, point, center, eye):
             ('Vantage elev.', georef.elevation(eye)))
 
 
-def benchmark_tile(renderer, width, height, packed, info, blocks, frames):
+def benchmark_tile(renderer, width, height, packed, info, blocks, frames, point_size=DEFAULT_POINT_SIZE):
     start = perf_counter()
     renderer.upload(packed, info, blocks, count_classes=False)
     print(f'Memory-mapped read + GPU upload: {perf_counter()-start:.3f} s', flush=True)
     camera = Camera(info, width/height)
     start = perf_counter()
-    first_count = renderer.draw(width, height, camera.matrix(width/height))
+    first_count = renderer.draw(width, height, camera.matrix(width/height), point_size=point_size)
     renderer.Finish()
     renderer.check_error('first frame')
     print(f'First draw: {(perf_counter()-start)*1000:.1f} ms', flush=True)
@@ -503,7 +546,7 @@ def benchmark_tile(renderer, width, height, packed, info, blocks, frames):
             start = perf_counter()
             camera.yaw += .012
             camera.position = camera.axes()[2] * distance
-            counts.append(renderer.draw(width, height, camera.matrix(width/height)))
+            counts.append(renderer.draw(width, height, camera.matrix(width/height), point_size=point_size))
             renderer.Finish()
             times.append(perf_counter()-start)
         renderer.check_error('orbit benchmark')

@@ -40,13 +40,18 @@ Building triangulations also requires **SciPy** in the Qt Python environment.
   follows the cursor and the viewport resizes when you release it.
 - Click the arrow beside a sidebar heading to collapse or expand that section.
 - **Home** fits the 3D view, **Shift+T** fits the top view, **C** cycles coloring,
-  **Shift+G** toggles ground only, and **P** cycles point size.
+  **Shift+G** toggles ground only, and **P** cycles the 1, 2, and 3 pixel point
+  diameter presets.
 - **Esc** closes the viewer.
 
 Edit [settings.yaml](settings.yaml) to customize any keyboard binding.
 Use a quoted key or a single shortcut chord such as `"J"` or `"Ctrl+O"`.
 Restart the viewer to load the changes. The Navigation pane displays the
 active bindings.
+
+Points render as 3-pixel circles by default. Change **Point diameter** under
+**Classifications** while viewing a tile, or set `point_size_px` in
+[settings.yaml](settings.yaml) to choose a different startup diameter.
 
 Reorder the entries under `sidebar_sections` in [settings.yaml](settings.yaml)
 to change the sidebar order. Set `expanded: false` on any entry to start it
@@ -70,7 +75,9 @@ green, with the tile's positive Y axis up. The footprint projects the camera
 view through the tile's elevation range. It describes the area in view before
 accounting for terrain occlusion or classification filters. The gold
 diamond marks the vantage point projected onto the XY plane. The map
-expands when the vantage point lies outside the tile.
+expands when the vantage point lies outside the tile. The FPS readout below
+the map measures presented terrain frames and shows **Idle** after redrawing
+stops.
 
 
 **Coordinates** shows the point under the cursor using the frontmost point
@@ -130,17 +137,25 @@ Terrain starts at four workers, or the number of available logical CPUs
 when fewer are available. Worker count has no effect on cache reuse.
 When the mesh is ready, click **Show faces** or press **Ctrl+F** to switch
 between points and faces at the same camera position.
-Face generation and rendering ignore LAS classifications. Click inspection
-still reads the source point cloud.
+Face generation uses geometry alone. Each shaded face uses the palette
+color of the majority class of its three vertices. If all three differ,
+the rarest of those classes across the entire tile wins, with the lower
+class code breaking exact frequency ties. Class checkboxes filter the
+point view. Click inspection still reads the source point cloud.
 
 The `triangulation` section of [settings.yaml](settings.yaml) controls gaps.
-`max_edge_length` limits the 3D length of every edge and the XY circumradius
-of every triangle, in source units. `edge_spacing_ratio` limits edges relative
-to the smaller of the two endpoints' local XY spacing estimates.
+`max_edge_length` sets an absolute edge cap and caps the XY circumradius,
+in source units. `edge_spacing_ratio` limits edges relative to the smaller
+of the two endpoints' local XY spacing estimates.
 `spacing_neighbors` sets how many neighboring returns contribute to each
 median spacing estimate. Terrain keeps the lowest return when several
-share exactly the same XY coordinates. Gaps remain open whenever the
-thresholds reject a connection.
+share exactly the same XY coordinates.
+
+The first pass applies both edge limits in 3D. The second pass can add
+faces across steep changes in elevation when all their horizontal edges
+pass both limits. A steep face must grow from an edge shared by exactly
+one existing face, and every edge can belong to at most two faces when
+adding steep faces. Both passes apply the XY circumradius cap.
 
 Restart after editing thresholds and click **Build triangulation** again.
 Terrain reuses cached meshes only when the tile and thresholds match.

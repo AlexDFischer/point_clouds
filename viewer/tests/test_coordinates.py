@@ -10,6 +10,21 @@ from viewer.spatial_tiles import Blocks
 
 
 class PointPickerTests(unittest.TestCase):
+    def test_hover_ignores_the_corner_of_a_circular_point(self):
+        points = np.zeros(2, dtype=VERTEX)
+        points['xyz'] = [(0, 0, .4), (.024, .024, -.4)]
+        blocks = Blocks(np.array([0, len(points)]),
+                        points['xyz'].min(axis=0)[None], points['xyz'].max(axis=0)[None])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'points.bin'
+            points.tofile(path)
+            picker = PointPicker(path, {'count': len(points)}, blocks, [0])
+            matrix = np.eye(4, dtype=np.float32)
+            np.testing.assert_array_equal(picker.pick(matrix, (100, 100), (50, 50), set(), 3),
+                                          points['xyz'][0])
+            np.testing.assert_array_equal(picker.pick(matrix, (100, 100), (50, 50), set(), 4),
+                                          points['xyz'][1])
+
     def test_wgs84_input(self):
         for text in ('32.125, -104.25', '32.125° -104.25°'):
             self.assertEqual(parse_wgs84(text), (-104.25, 32.125))
