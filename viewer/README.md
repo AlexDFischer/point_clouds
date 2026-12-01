@@ -1,232 +1,267 @@
-# Terrain — native point-cloud viewer
+# Terrain point-cloud viewer
 
-Terrain is a local Linux viewer for full-resolution LAS and LAZ point clouds.
+Terrain is a native Linux viewer for full-resolution LAS and LAZ. Use it
+to inspect aerial LiDAR, compare classifications, and view point clouds
+as shaded terrain meshes. For the modeling project and download helper,
+see the [project README](../README.md).
 
-## Run
+## Install and open files
 
-Install [Pixi](https://pixi.prefix.dev/latest/installation/) and run these
-commands from the repository root.
+Install Pixi, put a LAS or LAZ file where Terrain can read it, and run
+from the repository root. See the [Pixi installation page](https://pixi.prefix.dev/latest/installation/).
 
 ```sh
 pixi install --locked --manifest-path viewer/pixi.toml
 ./viewer/run-native.sh
 ```
 
-Terrain opens the file specified by `default_point_cloud` in
-[settings.yaml](settings.yaml). That path can be absolute or relative to
-the settings file.
-Use **File → Open** or **Ctrl+O** to select one or more LAS or LAZ files.
-Each selection replaces the current set. Tiles opened together must share
-their horizontal and vertical coordinate reference systems. The first tile
-sets the initial view and the reference tile width. You can also pass a
-single file path as the first command-line argument. The window, menu, file
-picker, and sidebar use Qt Widgets. Its viewport uses desktop OpenGL through
-`QOpenGLWidget`.
+Edit `default_point_cloud` in [settings.yaml](settings.yaml) to select a
+startup file. Relative paths are relative to the settings file. You can
+also pass a single file explicitly.
 
-### How the environment is built
-
-1. **Pixi** reads [pixi.toml](pixi.toml), solves the dependencies for
-   `linux-64`, writes `pixi.lock`, and installs into `viewer/.pixi/`.
-   Track the manifest and generated lockfile in Git. The `--locked` flag
-   checks the lockfile against the manifest and installs the recorded builds.
-2. **Conda-forge** provides the package builds. The environment includes
-   Python 3.13, NumPy, PyYAML, SciPy, PyQt6 with the Qt Wayland plugin,
-   the PDAL Python bindings and native library, PROJ, and SDL2 for the
-   offscreen benchmark. Pixi installs these Conda packages directly.
-3. **The launcher** uses Pixi's `terrain` task when Pixi is available.
-   The UI, LAZ worker, and triangulation worker use the same environment.
-   The host supplies the graphics driver and desktop session.
-
-For a manual split setup, you can use a dedicated Conda PDAL environment
-with system Qt. Set `POINT_CLOUD_PDAL_PYTHON` and
-`POINT_CLOUD_QT_PYTHON` to the two interpreters, or set
-`POINT_CLOUD_PYTHON` to one interpreter that has every dependency.
-Without Pixi, the launcher also checks `viewer/.cache/pdal-env/` for the
-PDAL worker.
-
-
-- Hold **W / S** or scroll up/down over the terrain to move along the line
-  of sight, including up or down when tilted. All keyboard translation,
-  wheel motion, and panning scale with distance to the center point.
-  Hold **R / F** to move forward
-  or backward horizontally at a constant elevation. In top view, R moves
-  toward the top of the screen and F toward the bottom. **A / D** strafe
-  horizontally. **T / G** move vertically up and down at the same X/Y location.
-- The **arrow keys** rotate the view in place by default. Toggle **Orbit with
-  arrow keys** in Navigation or press **Ctrl+R** to rotate around the point
-  used for the center readout. Left-drag rotates in place.
-- Right-drag pans by moving the camera. The view has a fixed 90° horizontal
-  field of view. Move closer with **W** or farther away with **S** to change
-  the apparent size of the terrain.
-- Left-click a point to highlight it and inspect its source record in the
-  **Selected point** panel.
-- Drag the divider beside the right sidebar to change its width. A guide
-  follows the cursor and the viewport resizes when you release it.
-- Click the arrow beside a sidebar heading to collapse or expand that section.
-- **Home** fits the 3D view, **Shift+T** fits the top view, **C** cycles coloring,
-  **Shift+G** toggles ground only, and **P** cycles the 1, 2, and 3 pixel point
-  diameter presets.
-- **Esc** closes the viewer.
-
-Edit [settings.yaml](settings.yaml) to customize any keyboard binding.
-Use a quoted key or a single shortcut chord such as `"J"` or `"Ctrl+O"`.
-Restart the viewer to load the changes. The Navigation pane displays the
-active bindings.
-
-Points render as 3-pixel circles by default. Change **Point diameter** under
-**Classifications** while viewing a tile, or set `point_size_px` in
-[settings.yaml](settings.yaml) to choose a different startup diameter.
-
-Reorder the entries under `sidebar_sections` in [settings.yaml](settings.yaml)
-to change the sidebar order. Set `expanded: false` on any entry to start it
-collapsed. Restart the viewer to apply these defaults.
-
-The file's `class_colors` mapping also lets you change the sidebar swatch
-and the color used in Classification mode. Values are quoted hex colors
-such as `2: "#d7b97b"` for ground. Any LAS class code from 0 to 255 can
-be added, and codes omitted from the mapping keep their fallback colors.
-
-The viewer opens in classification color mode. The **Classifications** legend
-shows the LAS class code, color, exact point count, and percentage
-for each class present. Click a checkbox or its row to show or hide that class
-in any color mode. **Shift+G** toggles ground only and restores the previous selection.
-Counts include every point in the tiles currently loaded for rendering,
-including hidden points. Scroll over the sidebar to see more classes when the
-list exceeds the available space. Standard class names follow the
-[ASPRS LAS 1.4 specification](https://www.asprs.org/wp-content/uploads/2019/03/LAS_1_4_r14.pdf).
-
-**Tile overview** shows all opened tile bounds in gray and the camera footprint in
-green, with the positive Y axis up. For a multi-tile scene, only tiles overlapping
-a one-tile-wide square centered on the vantage point enter the main viewport,
-up to four at a time. The renderer clips terrain beyond one tile width of
-horizontal distance from the vantage point. Nearby tiles are loaded at full
-resolution as you move, and distant tiles release their GPU buffers.
-Right-click a tile to copy its filename, full path, or center in WGS 84, fit
-the camera to its top view, build a triangulation, or close it. Closing a
-tile removes it from the scene and releases its GPU buffers. The footprint projects the camera
-view through the tile's elevation range. It describes the area in view before
-accounting for terrain occlusion or classification filters. The gold
-diamond marks the vantage point projected onto the XY plane. The map
-expands to keep the vantage point in view. The FPS readout below
-the map measures presented terrain frames and shows **Idle** after redrawing
-stops.
-
-
-**Coordinates** shows the point under the cursor using the frontmost point
-when rendered points overlap. Over a gap, it finds the nearest on-screen
-point by pixel distance. When the cursor is in the sidebar or outside the
-window, it shows the center point. Within `navigation_center_radius_px`
-of screen center (10 pixels by default), this is the return closest to the
-vantage. If the circle is empty, the center point is the visible return
-closest to the screen center by pixel distance.
-Picking respects the classification checkboxes. The section also shows
-the virtual vantage location and elevation, view azimuth clockwise from
-true north, and view inclination from the horizon. Positive inclination
-looks up and negative inclination looks down. Azimuth is undefined when
-looking straight up or down. The vantage is the perspective camera's eye position.
-
-Horizontal positions use WGS84 latitude and longitude, converted from the
-tile's horizontal CRS using the PROJ library and its database. Elevations
-use the tile's source vertical datum and units. Tiles without a usable
-horizontal CRS show a location message and an azimuth relative to grid north.
-
-Press **Ctrl+K** to focus **Jump to point**, then enter WGS 84 latitude and
-longitude and press Enter. The camera centers on the closest return by
-horizontal distance within the loaded tile's bounds. It keeps its viewing
-angles and distance to the previous center point. If the current view has
-no visible points, it uses the distance to the tile center instead.
-
-**Selected point** shows the classification, coordinates, and per-point
-fields available from the LAS/LAZ reader, including named extra dimensions.
-Press **Ctrl+C** or click the button beside the WGS 84 coordinate to copy
-decimal latitude and longitude, separated by a comma. A brief notification
-shows what was copied.
-The row after `GpsTime` shows the UTC date and time in `yyyy-mm-dd hh:mm:ss`.
-Files that store only seconds within a GPS week lack the week number needed
-to determine a calendar date.
-Clicking picks the nearest point by screen distance within
-`selection_radius_px` in [settings.yaml](settings.yaml), which defaults to
-10 pixels. Hidden classifications are excluded. The selection stays in place
-as you navigate. Clicking beyond the selection radius clears it.
-
-## Full-resolution rendering and benchmarks
-
-The first open decodes every point in a worker process and writes a compact
-16-byte record for each source point in file order. Coordinates are relative
-to the tile center, and class and intensity are preserved. The original
-LAS/LAZ remains the source for precise survey coordinates. Subsequent opens
-memory-map a spatially ordered copy of the cache and upload all points to one
-OpenGL buffer. A disk index tracks original record numbers for point
-inspection, using four bytes per point for typical tiles. During navigation
-the renderer skips blocks lying entirely
-outside the camera frustum. It submits every point from blocks that intersect
-the view, with full point density at every viewing distance.
-
-Use **Build triangulation** in the sidebar to cache a shaded XY Delaunay mesh
-for the first tile, or right-click any tile in **Tile overview** and select
-**Build triangulation**. A tile can be built while it is outside the current
-view. The sidebar shows progress for one build at a time.
-Use **Number of cores** to set the worker count before starting a build.
-Terrain starts at four workers, or the number of available logical CPUs
-when fewer are available. Worker count has no effect on cache reuse.
-Press **Ctrl+F** to toggle faces globally at the same camera position. With
-faces enabled, tiles with a ready mesh display faces and other tiles display
-points. Cached meshes are loaded as their tiles enter the view.
-Face generation uses geometry alone. Each shaded face uses the palette
-color of the majority class of its three vertices. If all three differ,
-the rarest of those classes across the entire tile wins, with the lower
-class code breaking exact frequency ties. Class checkboxes filter the
-point view. Click inspection still reads the source point cloud.
-
-The `triangulation` section of [settings.yaml](settings.yaml) controls gaps.
-`max_edge_length` sets an absolute edge cap in source units.
-`edge_spacing_ratio` limits edges relative to the smaller
-of the two endpoints' local XY spacing estimates.
-`spacing_neighbors` sets how many neighboring returns contribute to each
-median spacing estimate. Terrain keeps the lowest return when several
-share exactly the same XY coordinates.
-
-The first pass applies both edge limits in 3D. The second pass can add
-faces across steep changes in elevation when all their horizontal edges
-pass both limits. A steep face must grow from an edge shared by exactly
-one existing face, and every edge can belong to at most two faces when
-adding steep faces. Skinny triangles can pass when their edges are short
-enough. Each block triangulates with its existing overlap, so a triangle
-whose circumcircle extends beyond that overlap can disagree with adjacent
-blocks near a seam.
-
-Restart after editing thresholds and click **Build triangulation** again.
-Terrain reuses cached meshes only when the tile and thresholds match.
-The mesh represents a single surface in XY, so it can't represent separate
-surfaces stacked vertically at the same location.
-
-```bash
-./viewer/run-native.sh point_clouds/USGS_LPC_MT_Statewide_Phase2_2020_B20_319451.laz --benchmark 30
-./viewer/run-native.sh --prepare-only
+```sh
+./viewer/run-native.sh /path/to/tile.laz
 ```
 
-Benchmark mode opens a window, checks the first frame for terrain pixels, then
-times unsampled orbit draws at the fitted distance and a closer camera position. It reports
-the submitted point count, OpenGL renderer, cache lookup,
-memory-mapped read and upload, first draw, frame timings, and peak process RSS.
-The upload includes reading the mapped file, which can be faster when the OS
-has cached it. Frame timing includes GPU synchronization and excludes window
-presentation. RSS measures process memory and is not a VRAM measurement.
-The standard benchmark uses the Qt viewport. Use `--offscreen --benchmark 5`
-for a renderer-only smoke test without a display. That mode uses SDL2 to
-create an offscreen GL context. If OpenGL reports `llvmpipe`, the numbers
-measure CPU rendering.
+If the configured default is missing, select a local tile from the window.
+**File → Open** or **Ctrl+O** accepts multiple files at once. Each open
+replaces the current set. Tiles opened together must share their horizontal
+and vertical coordinate reference systems. The first tile sets the initial
+view and the reference width for the multi-tile drawing limits.
 
-Full-resolution caches live in the repository's `.cache/full-resolution/`. The largest
-1 km tile uses about 655 MB for the source-order cache and another 655 MB for
-the spatially ordered copy. The viewer builds the spatial copy once, reusing
-any existing source-order cache. Remove all files for an unused tile to reclaim
-the space. The next open will rebuild them from the original file.
+### Download from USGS
 
+1. Open **File → Download point clouds** and choose **USGS National Map (free)**.
+2. Enter a WGS 84 latitude and longitude, or click **Use view center** when
+   viewing a georeferenced tile. **Search distance** is the distance from
+   the center to each side of the search area. The default is 1 km.
+3. Click **Search**, check the LAS or LAZ files you want, and click
+   **Download checked tiles**. Files go to `point_clouds/` by default.
+   **Browse** changes the destination.
+4. Click **Open downloaded tiles** to open the completed files as a new scene.
+   Opening together requires compatible coordinate reference systems.
 
-## Verification
+Search and transfers run in the background and can be cancelled.
+Terrain reuses valid local files where possible, verifies download sizes
+when available, and preserves completed files if another transfer fails.
+For a broad search, reduce the search distance if Terrain reports that
+the result list is incomplete. The free method uses the [USGS TNMAccess API](https://www.usgs.gov/faqs/there-api-accessing-national-map-data).
 
-Run `pixi run --locked --manifest-path viewer/pixi.toml test-viewer` from the
-repository root. In a manual split setup, run
-`python -m unittest discover -s viewer/tests` in the PDAL environment and
-`python -m unittest viewer.tests.test_triangulation` in the Qt/SciPy environment.
+When you move the camera horizontally beyond all open tile bounds,
+Terrain checks for a tile covering its new position. The **Download tile?**
+dialog lists the filenames, source, and sizes when available. When
+multiple tiles cover the position, all start checked. Uncheck any you want
+to skip. Press **Enter** for **Yes** or **Esc** for **No**. Terrain adds compatible downloads to
+the current scene and keeps the camera in place. A tile with a different
+coordinate reference system is saved to disk and can be opened separately.
+
+### What Pixi installs
+
+| Part | Role |
+| --- | --- |
+| [pixi.toml](pixi.toml) | The viewer's Pixi workspace. Declares the `linux-64` platform, Conda-forge channel, dependencies, and named commands. |
+| [pixi.lock](pixi.lock) | The resolved package builds. `--locked` checks the manifest against the lockfile and installs those builds. |
+| `viewer/.pixi/` | The installed local environment. Pixi recreates it from the tracked manifest and lockfile. |
+| Conda-forge | Supplies Python 3.13, NumPy, PyYAML, SciPy, PyQt6 and its Wayland plugin, PDAL and its Python bindings, PROJ, and SDL2. |
+| Linux host | Supplies the graphics driver and desktop session for Qt's desktop OpenGL viewport. |
+
+Pixi manages the Conda packages directly. A separate Conda installation,
+root `.venv/`, or `from_scratch_sinkholes` environment is unnecessary.
+The launcher uses the Pixi `terrain` task by default and shares that
+environment across the desktop app, LAZ worker, and triangulation worker.
+The offscreen benchmark uses SDL2 for its OpenGL context.
+
+### Manual environments
+
+To use one existing environment, set `POINT_CLOUD_PYTHON` to the Python
+executable that has all the dependencies. To split the environments, set
+`POINT_CLOUD_QT_PYTHON` to the viewer interpreter and
+`POINT_CLOUD_PDAL_PYTHON` to the data worker interpreter.
+
+```sh
+POINT_CLOUD_QT_PYTHON=/path/to/qt/bin/python \
+POINT_CLOUD_PDAL_PYTHON=/path/to/pdal/bin/python \
+./viewer/run-native.sh /path/to/tile.laz
+```
+
+The desktop interpreter needs NumPy, PyYAML, PyQt6 or PySide6, and
+compatible Qt and OpenGL libraries. It also uses SciPy for triangulation
+and PROJ for coordinate conversion. The data interpreter needs NumPy and
+PDAL. Install PyYAML there too if you use the default file with a headless
+command. In a split setup, the launcher runs `--prepare-only` and
+`--offscreen` with the data interpreter. Offscreen benchmarks also need
+SDL2 and OpenGL. The launcher's fallback search includes
+`viewer/.cache/pdal-env/` and the local `.venv/`.
+
+## Navigate and inspect
+
+| Control | Action |
+| --- | --- |
+| **W / S**, scroll wheel | Move toward or away from what you are looking at, including elevation changes when the camera is tilted. |
+| **R / F** | Move forward or backward at a fixed elevation. In top view, R moves toward the top of the screen. |
+| **A / D**, **T / G** | Strafe left or right, or move straight up or down. |
+| **Arrow keys**, left-drag | Rotate the view. **Ctrl+R** toggles whether the arrow keys orbit around the center point. |
+| Right-drag | Pan by moving the camera. |
+| **Home**, **Shift+T** | Fit the first opened tile in 3D or from directly above. |
+| Left-click, **Ctrl+C** | Select a point, then copy its coordinates when available. The Selected point panel also has a copy button. |
+| **Ctrl+K** | Focus the **Jump to point** box. |
+| **C**, **Shift+G**, **P** | Cycle coloring, toggle ground only, or cycle the 1, 2, and 3 pixel point diameters. |
+| **Ctrl+F**, **Esc** | Toggle faces across the scene, or close Terrain. |
+
+The view has a fixed 90° horizontal field of view. Move closer or farther
+away to change how large the terrain appears. Translation speed scales
+with distance to the center point. Drag the sidebar divider to resize it.
+A guide follows the cursor until you release the divider. Use the arrow
+beside each sidebar heading to expand or collapse its contents.
+
+### Tile overview and classifications
+
+**Tile overview** shows the opened tile bounds in gray, the camera
+footprint in green, and the vantage point as a gold diamond. Positive
+grid Y is up. The footprint shows where the view intersects the tile
+bounds through the tile's elevation range, before terrain occlusion or
+classification filtering. The map expands to keep the camera marker visible.
+The FPS readout counts presented terrain frames and shows **Idle** when
+redrawing stops.
+
+In a multi-tile scene, tiles overlapping a one-tile-wide square around
+the camera are eligible for drawing, up to four at a time. Terrain clips
+the displayed area beyond one tile width horizontally from the camera.
+It loads nearby tiles as you move and releases distant GPU buffers.
+Right-click a single tile to see its filename above its actions. Where
+tiles overlap, hover over a filename to open that tile's submenu. Use the
+tile actions to copy the filename, absolute path, or WGS 84
+center, jump to the fitted top view, build a triangulation, or close the
+tile. Closing unloads the tile without deleting its source or cache.
+
+**Classifications** shows the LAS class codes, colors, point counts,
+and percentages for tiles loaded for rendering. The counts include hidden
+points. Use the checkboxes to filter points in classification, elevation,
+or intensity mode. **Shift+G** toggles ground only and restores the
+previous selection when turned off. Classifications are survey metadata
+and can contain errors. Class names follow the [ASPRS LAS 1.4 specification](https://www.asprs.org/wp-content/uploads/2019/03/LAS_1_4_r14.pdf).
+
+### Coordinates and source records
+
+- **Coordinates** shows the frontmost point under the cursor. Over a gap it
+  finds the point closest in screen pixels. When the cursor leaves the
+  viewport, it shows the center point. Within the center radius, it picks
+  the return nearest the camera. If the circle is empty, it picks the
+  visible return closest to the center in screen pixels.
+- The same section shows the camera's coordinates, elevation, azimuth,
+  and inclination. Azimuth is clockwise from true north when WGS 84 is
+  available and from grid north otherwise. The vertical view has no
+  azimuth. Negative inclination looks down. Elevation uses the source
+  vertical datum and units. A usable horizontal CRS and PROJ are required
+  for WGS 84 output.
+- In **Jump to point**, enter WGS 84 latitude and longitude separated by a
+  comma, then press Enter. Terrain finds the closest return horizontally
+  within an opened tile and moves the camera to center it. It keeps the
+  viewing angles and the distance to the previous center point. If the view
+  has no visible returns, it uses the distance to the camera's reference
+  tile center.
+- **Selected point** shows the source record's classification, precise
+  coordinates, and available attributes, including extra dimensions.
+  Click within the selection radius to pick a point. Clicking farther
+  away clears the selection. Hidden classes are excluded when picking
+  points on tiles in point mode. The row after `GpsTime` shows UTC as
+  `yyyy-mm-dd hh:mm:ss` when the file has enough timing information. A value that
+  contains only seconds within a GPS week requires the week number.
+  Copied locations use decimal latitude, longitude.
+
+### Settings
+
+Edit [settings.yaml](settings.yaml) and restart Terrain to apply changes.
+
+- `keys` maps actions to a quoted key or chord such as `"J"` or `"Ctrl+O"`.
+  The Navigation section displays the active bindings.
+- `sidebar_sections` sets section order and startup expansion. Use
+  `expanded: false` to start a section collapsed.
+- `point_size_px` sets the startup diameter of point circles, 3 pixels by
+  default. Use **Point diameter** in the sidebar to change it while viewing.
+- `selection_radius_px` sets the maximum screen distance for a click
+  selection. `navigation_center_radius_px` sets the radius for choosing a
+  center return by camera distance. Both default to 10 pixels.
+- `class_colors` accepts quoted `"#RRGGBB"` colors for LAS class codes
+  0–255. Omitted codes use fallback colors.
+
+## Build terrain meshes
+
+Use **Build triangulation** in the sidebar for the first tile, or from
+the tile's right-click menu in **Tile overview**. The tile can be outside
+the main view. The sidebar shows progress for one build at a time.
+**Number of cores** controls CPU workers for the next build and defaults
+to four or the available logical core count, whichever is smaller.
+Changing worker count preserves cache reuse.
+
+**Ctrl+F** switches the entire scene between points and faces at the same
+camera pose. With faces enabled, tiles with a ready mesh draw faces and the
+remaining tiles draw points. Each face uses the majority class color of its
+vertices. If all three classes differ, the least frequent class in that tile
+wins, with ties going to the lower class code. Point inspection continues
+to use the source LAS/LAZ records.
+
+Terrain builds a Delaunay triangulation in XY using geometry. Where
+identical XY positions have different elevations, it keeps the lowest
+return for meshing. The mesh is a terrain surface with a single height per
+XY position. Use the point view to inspect vertically stacked returns,
+overhangs, and gaps.
+
+The `triangulation` settings control how faces bridge gaps.
+
+| Setting | Effect |
+| --- | --- |
+| `max_edge_length` | Caps edge length in source units. The first pass measures XYZ distance. The steep-face pass measures horizontal distance. |
+| `edge_spacing_ratio` | Also caps an edge to this multiplier times the smaller spacing estimate at its two endpoints. For example, spacings of 0.25 and 0.40 with a ratio of 1.8 give a local cap of 0.45, subject to the absolute cap. |
+| `spacing_neighbors` | Controls how many nearby distinct XY positions feed the median spacing estimate. See the settings comments for the distance cap used in this estimate. |
+
+The steep-face pass can bridge a large vertical change across a small
+horizontal gap if the triangle attaches to an open edge. It keeps at most
+two faces per edge when adding steep faces. Blocks use a finite overlap,
+so some triangles can differ near block boundaries. Restart after changing
+thresholds and build the mesh again. Cache entries are specific to the
+tile and its triangulation settings.
+
+## Files, caches, and disk space
+
+Most users keep originals in `point_clouds/`. Terrain stores derived files
+under `.cache/full-resolution/` at the repository root by default.
+Use `--cache-dir /path/to/cache` to change that location.
+
+| Cache file | Contents |
+| --- | --- |
+| `<tile-key>.bin` | Source-order vertices with a small header. Each point takes 16 bytes. |
+| `<tile-key>.grid-v1.bin` and `.grid-v1.npz` | Spatially ordered vertices and the block index used for visibility checks. Each spatial vertex takes another 16 bytes. |
+| `<tile-key>.grid-v1.rows` | Mapping back to the original LAS/LAZ record. It typically takes four bytes per point. |
+| `<tile-key>.grid-v1.mesh-v4-<settings-key>.bin` and matching `.npz` | Triangle indices and their spatial index. These exist after a mesh build. |
+
+For 40.9 million points, the two vertex files and source-record mapping
+together take about 1.47 GB before mesh files. The cache names are hashes.
+Moving or replacing a source file can produce a new set of entries.
+To reclaim space, close Terrain and remove the cache files for the unused
+tile or the entire cache directory. Terrain rebuilds them from LAS/LAZ
+when needed. Keep the source files and any local labels you care about.
+
+## Benchmarks and tests
+
+```sh
+./viewer/run-native.sh /path/to/tile.laz --prepare-only
+./viewer/run-native.sh /path/to/tile.laz --benchmark 30
+./viewer/run-native.sh /path/to/tile.laz --offscreen --benchmark 5
+pixi run --locked --manifest-path viewer/pixi.toml test-viewer
+```
+
+`--prepare-only` builds or verifies the source and spatial caches without
+opening a window. The standard benchmark opens a Qt window, verifies the
+first draw, and times full-resolution orbit draws at fitted and close-up
+distances. It reports the renderer, vertices submitted, preparation and
+upload times, frame timings, and peak process memory. Timing includes GPU
+synchronization and excludes window presentation. Peak process memory
+measures RSS. Use the live sidebar FPS readout to assess presented frames.
+An offscreen benchmark uses SDL2, and `llvmpipe` identifies software rendering.
+
+The test command runs the viewer's unit tests. To run the full suite
+manually, use an environment with PDAL, NumPy, PyYAML, and SciPy and run
+`python -m unittest discover -s viewer/tests` from the repository root.
+In a split setup, use `python -m unittest viewer.tests.test_triangulation`
+to run the mesh tests in the desktop environment with SciPy.

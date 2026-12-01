@@ -6,6 +6,10 @@ def tile_extents(info):
     return np.subtract(info['bounds'][3:], info['bounds'][:3])
 
 
+def tile_contains_xy(tile, xy):
+    return np.all(np.abs(xy - tile['shift'][:2]) <= tile['extents'][:2] / 2)
+
+
 def tile_matrix(matrix, shift):
     adjusted = matrix.copy()
     adjusted[3] += np.asarray(shift, dtype=float) @ matrix[:3]
