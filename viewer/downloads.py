@@ -9,12 +9,16 @@ import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import tempfile
-from time import monotonic
+from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from aws_lidar import BUCKET, NANO, LidarS3, S3ResponseError, UsageLedger
+
+from .aws_credentials import config_directory, resolve_credentials, save_preference
 from .las_header import header
 
 
@@ -33,6 +37,37 @@ class DownloadTile:
     size: int | None = None
     title: str = ''
     bounds: tuple[float, float, float, float] | None = None
+    alternate_keys: tuple[str, ...] = ()
+
+
+FREE_PROVIDER = 'usgs-public'
+PAID_PROVIDER = 'usgs-requester-pays'
+
+
+def download_method():
+    try:
+        with (config_directory() / 'download-options.json').open(encoding='utf-8') as file:
+            method = json.load(file)['method']
+        if method in PROVIDERS:
+            return method
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return FREE_PROVIDER
+
+
+def save_download_method(method):
+    save_preference(config_directory() / 'download-options.json', {'method': method})
+
+
+def paid_ledger():
+    return UsageLedger(config_directory() / 'aws-usage.sqlite3')
+
+
+def paid_estimate(tiles):
+    settings = paid_ledger().settings()
+    head = UsageLedger.estimate('HEAD', 0, settings)
+    return sum(head * (1 + len(tile.get('alternate_keys', ())))
+               + UsageLedger.estimate('GET', tile['size'], settings) for tile in tiles) / NANO
 
 
 def search_bounds(lon, lat, distance_km):
@@ -251,9 +286,111 @@ def valid_file(path, size):
         return False
 
 
+def requester_pays_key(value):
+    if value.startswith('s3://'):
+        parsed = urlsplit(value)
+        if parsed.netloc != BUCKET or parsed.query or parsed.fragment:
+            raise DownloadError('Use an object key or an s3://usgs-lidar/ URL.')
+        value = unquote(parsed.path.lstrip('/'))
+    if (not value.startswith('Projects/') or not value.lower().endswith('.laz') or
+            len(value.encode()) > 1024 or len(value.split('/')) < 3 or
+            any(part in ('', '.', '..') for part in value.split('/')) or
+            any(ord(char) < 32 or ord(char) == 127 for char in value)):
+        raise DownloadError('Enter a LAZ object key in Projects/ or its s3://usgs-lidar/ URL.')
+    return value
+
+
+class USGSRequesterPays:
+    label = 'USGS S3 (Requester Pays)'
+
+    def __init__(self, catalog=None, client_factory=LidarS3, credentials=resolve_credentials):
+        self.catalog = catalog if catalog is not None else USGSPublic()
+        self.client_factory = client_factory
+        self.credentials = credentials
+        self.client = None
+
+    def search(self, bounds):
+        products, truncated = self.catalog.search(bounds)
+        tiles = {}
+        for product in products:
+            if product.size is None:
+                continue
+            path = unquote(urlsplit(product.locator).path)
+            # Preserve the catalog's full project path, including LAZ/laz.
+            # Some older objects also use shorter keys in Requester Pays.
+            parts = path.split('/')
+            try:
+                index = next(i for i, part in enumerate(parts) if part.lower() == 'projects')
+                relative = parts[index + 1:]
+                key = requester_pays_key('/'.join(['Projects', *relative]))
+                without_laz = relative
+                if len(relative) >= 3 and relative[-2].lower() == 'laz':
+                    without_laz = relative[:-2] + relative[-1:]
+                candidates = (without_laz[-2:], without_laz)
+                alternates = tuple(dict.fromkeys(
+                    '/'.join(['Projects', *segments]) for segments in candidates
+                    if segments != relative
+                ))
+            except (StopIteration, DownloadError):
+                continue
+            tiles.setdefault(key, DownloadTile(product.name, key, product.size, product.title,
+                                               product.bounds, alternate_keys=alternates))
+        return list(tiles.values()), truncated
+
+    def download(self, tile, directory, progress):
+        keys = [requester_pays_key(tile.locator)]
+        for candidate in tile.alternate_keys[:2]:
+            alternate = requester_pays_key(candidate)
+            if alternate not in keys and alternate.rsplit('/', 1)[-1] == keys[0].rsplit('/', 1)[-1]:
+                keys.append(alternate)
+        if type(tile.size) is not int or tile.size <= 0:
+            raise DownloadError('An approved size limit is required for an AWS download.')
+        if self.client is None:
+            self.client = self.client_factory(directory, config_directory())
+        client = self.client
+        for key in keys:
+            cached = client.ledger.cached(key, directory)
+            if cached:
+                return directory / cached['filename']
+        client.connect(self.credentials().values)
+        for key in keys:
+            try:
+                offer = client.quote(key)
+                break
+            except S3ResponseError as error:
+                if error.status != 404:
+                    raise
+        else:
+            raise DownloadError(f'S3 could not find the tile (HTTP 404). Checked {", ".join(keys)}. '
+                                'Try the free method or enter the exact S3 key.')
+        if offer['cached']:
+            return directory / offer['filename']
+        if offer['size'] > tile.size:
+            raise DownloadError(f'S3 reports {offer["size"] / 1024**2:,.2f} MiB, above the approved size. '
+                                'Use the exact S3 object key with a higher limit.')
+        transfer = client.download(offer['quote_id'])
+        if transfer['cached']:
+            return directory / transfer['filename']
+        job_id = transfer['job_id']
+        try:
+            while True:
+                job = client.job_status(job_id)
+                progress(job['received'], job['size'])
+                if job['status'] == 'complete':
+                    return directory / job['filename']
+                if job['status'] in ('failed', 'cancelled'):
+                    raise DownloadError(job['message'])
+                sleep(.2)
+        except Cancelled:
+            client.cancel(job_id)
+            while client.job_status(job_id)['status'] in ('queued', 'downloading'):
+                sleep(.1)
+            raise
+
+
 # Providers expose a label, search(bounds) -> (tiles, truncated), and
 # download(tile, directory, progress) -> Path. Credentials and transport are provider-specific.
-PROVIDERS = {'usgs-public': USGSPublic}
+PROVIDERS = {FREE_PROVIDER: USGSPublic, PAID_PROVIDER: USGSRequesterPays}
 
 
 def send(**message):
@@ -289,14 +426,14 @@ def main():
                     path = str(provider.download(tile, directory, progress))
                     paths.append(path)
                     completed[path] = tile.locator
-                except (ValueError, OSError, HTTPException) as error:
+                except (ValueError, OSError, HTTPException, sqlite3.Error) as error:
                     errors.append(f'{tile.name}: {error}')
             send(paths=paths, errors=errors, completed=completed)
         return 0
     except Cancelled:
         send(cancelled=True, paths=paths, errors=errors, completed=completed)
         return 0
-    except (ValueError, OSError, HTTPException) as error:
+    except (ValueError, OSError, HTTPException, sqlite3.Error) as error:
         send(error=str(error))
         return 1
 

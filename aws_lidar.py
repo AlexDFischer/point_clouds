@@ -3,7 +3,7 @@
 Only reads the fixed USGS bucket. Credentials never enter the usage database.
 The estimate is an app-local guardrail, not AWS billing or an account-wide cap.
 """
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_CEILING
 import hashlib
@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import tempfile
 import threading
 import time
 from urllib.error import HTTPError, URLError
@@ -32,6 +33,17 @@ LIST_MAX_BYTES = 1024**2
 
 class LimitError(ValueError):
     pass
+
+class S3ResponseError(ValueError):
+    def __init__(self, status, key):
+        self.status = status
+        if status == 404:
+            message = f'S3 object not found (HTTP 404): {key}'
+        elif status == 403:
+            message = 'S3 denied access (HTTP 403). Check the AWS session and bucket read permissions.'
+        else:
+            message = f'AWS returned HTTP {status}.'
+        super().__init__(message)
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
@@ -92,11 +104,10 @@ class UsageLedger:
             db.execute('INSERT OR IGNORE INTO settings VALUES (1, ?)', (json.dumps({
                 'monthly_usd': 1.0, 'monthly_gib': 5.0, 'usd_per_gib': .12,
                 'list_per_1000': .005, 'get_per_1000': .0004}),))
-            # A crashed or stopped process may still have incurred the entire reservation.
-            db.execute("UPDATE events SET status='interrupted' WHERE status='pending'")
-
+    @contextmanager
     def db(self):
-        return sqlite3.connect(self.path, timeout=30)
+        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
+            yield db
 
     def settings(self):
         with self.db() as db:
@@ -223,7 +234,7 @@ class LidarS3:
         except HTTPError as exc:
             status = exc.code
             exc.close()
-            raise ValueError(f'AWS returned HTTP {status}. Check S3 read/list permissions, credentials, session expiry, and system clock. No automatic retry was made.') from None
+            raise S3ResponseError(status, key) from None
         except (URLError, TimeoutError, OSError):
             raise ValueError('AWS connection failed. No automatic retry was made; the usage reservation was retained.') from None
 
@@ -320,11 +331,15 @@ class LidarS3:
             self.jobs[job_id]['_cancel'].set()
         return dict(ok=True)
 
+    def job_status(self, job_id):
+        with self.lock:
+            return {key: value for key, value in self.jobs[job_id].items() if key != '_cancel'}
+
     def _download(self, job, offer, credentials, event):
         leaf = Path(offer['key']).stem[:160] + Path(offer['key']).suffix.lower()
         filename = hashlib.sha256(offer['key'].encode()).hexdigest()[:16]+'_'+leaf
         dest = self.data_dir / filename
-        tmp = self.data_dir / (filename+'.part')
+        tmp = None
         received = 0
         try:
             if job['_cancel'].is_set():
@@ -334,7 +349,9 @@ class LidarS3:
             with closing(self._open('GET', offer['key'], {}, credentials, {'if-match':offer['etag']})) as response:
                 if int(response.headers.get('Content-Length','-1')) != offer['size']:
                     raise ValueError('Object size changed; transfer stopped before reading its body.')
-                with tmp.open('wb') as f:
+                with tempfile.NamedTemporaryFile(dir=self.data_dir, prefix='.terrain-', suffix='.part',
+                                                 delete=False) as f:
+                    tmp = Path(f.name)
                     while received < offer['size']:
                         if job['_cancel'].is_set():
                             raise ValueError('Download cancelled. Its full cost reservation is retained.')
@@ -356,7 +373,8 @@ class LidarS3:
             with self.lock:
                 job.update(status='complete', filename=filename)
         except Exception as exc:
-            tmp.unlink(missing_ok=True)
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
             self.ledger.finish(event, 'cancelled' if job['_cancel'].is_set() else 'failed', received)
             with self.lock:
                 # Error text is generated locally; HTTP errors never expose request headers.

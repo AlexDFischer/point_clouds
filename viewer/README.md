@@ -31,7 +31,8 @@ view and the reference width for the multi-tile drawing limits.
 
 ### Download from USGS
 
-1. Open **File → Download point clouds** and choose **USGS National Map (free)**.
+1. Under **File → Download options**, choose **USGS National Map (free)** or
+   **USGS S3 (Requester Pays)** and save. Then open **File → Download point clouds**.
 2. Enter a WGS 84 latitude and longitude, or click **Use view center** when
    viewing a georeferenced tile. **Search distance** is the distance from
    the center to each side of the search area. The default is 1 km.
@@ -54,6 +55,57 @@ multiple tiles cover the position, all start checked. Uncheck any you want
 to skip. Press **Enter** for **Yes** or **Esc** for **No**. Terrain adds compatible downloads to
 the current scene and keeps the camera in place. A tile with a different
 coordinate reference system is saved to disk and can be opened separately.
+
+### Use AWS Requester Pays
+
+Select **USGS S3 (Requester Pays)** in **File → Download options** to see
+AWS sign-in, current ledger usage, and monthly limits. Use an IAM user or
+role with read access to `usgs-lidar` in `us-west-2`. See the
+[USGS Requester Pays instructions](https://www.usgs.gov/media/files/lidar-point-cloud-aws-requester-pays-instructions).
+
+- For **AWS console** sign-in, install AWS CLI v2.32 or later. Enter a
+  profile name such as `lidar-viewer` and click **Sign in in browser**.
+  The app uses `AWS_REGION` or `AWS_DEFAULT_REGION` for console sign-in
+  when set, and defaults to `us-east-1`. See the [AWS CLI console sign-in guide](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sign-in.html).
+- For **IAM Identity Center**, configure the profile in a terminal with
+  `aws configure sso --profile lidar-viewer`, then select that profile
+  and sign in through Terrain. See the [AWS CLI IAM Identity Center guide](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sso.html).
+- To use an existing profile, enter its name and select **Use credentials**.
+  A complete `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` pair takes
+  precedence, with `AWS_SESSION_TOKEN` when required. `AWS_PROFILE`
+  overrides the saved profile choice when using profiles.
+
+Terrain stores only the selected profile name in
+`~/.config/lidar_viewer/aws-profile.json` or under `$XDG_CONFIG_HOME`
+when set. The AWS CLI manages temporary credentials and refresh tokens
+in its own cache. Checking the credential source sends no S3 requests.
+
+Geographic searches, including those triggered by navigation, use the public
+USGS catalog to find tiles and estimate sizes. In paid mode, Terrain maps
+recognized project links with known sizes to S3. If the catalog is unavailable
+or a project link does not match its S3 layout, paste the exact LAZ key or
+`s3://usgs-lidar/Projects/…/tile.laz` into **Exact S3 object key**, set the
+maximum transfer size, and click **Add to list**.
+
+The paid confirmation shows the estimated charge for the checked tiles,
+including size checks. After approval Terrain first checks the full catalog
+project path, including the LAZ directory. On HTTP 404 it can check up to two
+shorter keys. It downloads the file if its size fits the approved maximum and
+the ledger allows the GET request. The usage ledger at
+`~/.config/lidar_viewer/aws-usage.sqlite3` uses configurable transfer rates
+and starts with monthly limits of **$1 estimated** and **5 GiB**. Failed or
+interrupted requests retain their reservations. Use AWS billing to verify
+actual charges. See [AWS Requester Pays](https://docs.aws.amazon.com/AmazonS3/latest/userguide/ObjectsinRequesterPaysBuckets.html).
+
+### Capture download errors
+
+Launch Terrain from a terminal to see the full text of download errors,
+including the S3 keys it checked. To save the terminal output as well,
+run this from the repository root.
+
+```sh
+./viewer/run-native.sh 2>&1 | tee /tmp/terrain.log
+```
 
 ### What Pixi installs
 

@@ -26,7 +26,8 @@ Terrain tries the startup file in [viewer/settings.yaml](viewer/settings.yaml).
 On a fresh checkout, pass your own file path to `./viewer/run-native.sh`,
 change `default_point_cloud`, or use **File → Open** when the window
 appears. **Ctrl+O** can select multiple compatible tiles. Use **File →
-Download point clouds** to search by location and download free USGS tiles.
+Download point clouds** to search by location and download USGS tiles.
+Use **File → Download options** to choose the free or AWS Requester Pays method.
 For controls,
 manual environment setup, triangulation, caches, and performance tests,
 see the [Terrain viewer guide](viewer/README.md).
@@ -39,7 +40,7 @@ see the [Terrain viewer guide](viewer/README.md).
 | `point_clouds/` | Local source LAS/LAZ files. Files here are ignored by Git. |
 | `.cache/full-resolution/` | Terrain's rebuildable point, spatial index, and mesh caches. Use `--cache-dir` to put them on another disk. |
 | `viewer/.pixi/` | The local environment that Pixi installs. Its manifest and lockfile are tracked. |
-| [aws_lidar.py](aws_lidar.py) | A standalone Python helper for USGS Requester Pays. |
+| [aws_lidar.py](aws_lidar.py) | The USGS Requester Pays backend, also usable from Python. |
 | [AGENTS.md](AGENTS.md) | Project goals, code map, and implementation details for contributors and coding agents. |
 
 There are no tracked labeled datasets or model checkpoints.
@@ -50,9 +51,8 @@ rebuild.
 
 The Python module [aws_lidar.py](aws_lidar.py) can list and download LAS/LAZ
 files from the `usgs-lidar` bucket in `us-west-2`. It uses the Python
-standard library. Use this helper from Python for Requester Pays, then
-open the downloaded files in Terrain. The viewer's download dialog
-currently offers the free public USGS method.
+standard library. You can use Requester Pays from Terrain's
+**File → Download options** or call the backend from Python.
 
 To open a local usage ledger from the repository root, start Python and run
 the following. This reads local state without contacting S3.
@@ -60,10 +60,20 @@ the following. This reads local state without contacting S3.
 ```python
 from pathlib import Path
 from aws_lidar import LidarS3
+from viewer.aws_credentials import config_directory
 
 Path("point_clouds").mkdir(exist_ok=True)
-lidar = LidarS3("point_clouds", ".cache/aws-lidar")
+lidar = LidarS3("point_clouds", config_directory())
 print(lidar.status()["usage"])
+```
+
+To use environment credentials or the AWS profile selected in
+**File → Download options**, use the same resolver as Terrain.
+
+```python
+from viewer.aws_credentials import resolve_credentials
+
+lidar.connect(resolve_credentials().values)
 ```
 
 - Create a `LidarS3(data_dir, state_dir)` instance with an existing directory

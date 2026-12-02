@@ -6,13 +6,14 @@ import json
 import math
 import os
 from pathlib import Path
+import sqlite3
 import sys
 from time import perf_counter
 
 import numpy as np
 
 if find_spec('PySide6'):
-    from PySide6.QtCore import QPointF, QProcess, QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
+    from PySide6.QtCore import QPointF, QProcess, QProcessEnvironment, QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
     from PySide6.QtGui import (
         QAction, QColor, QIcon, QKeySequence, QPainter, QPainterPath, QPalette,
         QPen, QPixmap, QPolygonF, QSurfaceFormat,
@@ -20,13 +21,13 @@ if find_spec('PySide6'):
     from PySide6.QtOpenGLWidgets import QOpenGLWidget
     from PySide6.QtWidgets import (
         QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-        QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QProgressBar, QPushButton,
+        QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
         QScrollArea, QSizePolicy, QSpinBox, QSplitter,
         QTableWidget, QTableWidgetItem,
         QToolButton, QVBoxLayout, QWidget,
     )
 elif find_spec('PyQt6'):
-    from PyQt6.QtCore import QPointF, QProcess, QRectF, QSignalBlocker, QSize, Qt, QTimer, pyqtSignal as Signal
+    from PyQt6.QtCore import QPointF, QProcess, QProcessEnvironment, QRectF, QSignalBlocker, QSize, Qt, QTimer, pyqtSignal as Signal
     from PyQt6.QtGui import (
         QAction, QColor, QIcon, QKeySequence, QPainter, QPainterPath, QPalette,
         QPen, QPixmap, QPolygonF, QSurfaceFormat,
@@ -34,7 +35,7 @@ elif find_spec('PyQt6'):
     from PyQt6.QtOpenGLWidgets import QOpenGLWidget
     from PyQt6.QtWidgets import (
         QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-        QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QProgressBar, QPushButton,
+        QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
         QScrollArea, QSizePolicy, QSpinBox, QSplitter,
         QTableWidget, QTableWidgetItem,
         QToolButton, QVBoxLayout, QWidget,
@@ -42,8 +43,12 @@ elif find_spec('PyQt6'):
 else:
     raise RuntimeError('Install PySide6 or PyQt6 to run the Qt viewer.')
 
+from .aws_credentials import ENV_KEYS, CredentialError, browser_command, selected_profile
 from .coordinates import PointPicker, TileCoordinates, parse_wgs84
-from .downloads import PROVIDERS, contains_wgs84, covering_tiles, search_bounds
+from .downloads import (
+    PAID_PROVIDER, PROVIDERS, contains_wgs84, covering_tiles, download_method, paid_estimate, paid_ledger,
+    requester_pays_key, save_download_method, search_bounds,
+)
 from .full_resolution import packed_path
 from .las_header import LAS_PATTERNS, point_cloud_path
 from .lidar_classes import class_label, format_share, palette_with_overrides
@@ -204,6 +209,212 @@ class TileLoader(QProcess):
                 self.waitForFinished(500)
 
 
+class AwsCredentialsPanel(QWidget):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.busy = False
+        self.environment_override = any(os.environ.get(key) for key in ENV_KEYS)
+        self.profile_override = bool(os.environ.get('AWS_PROFILE') or os.environ.get('AWS_DEFAULT_PROFILE'))
+        self.check_worker = TileLoader(REPO_DIR, self)
+        self.check_worker.ready.connect(self.checked)
+        self.check_worker.failed.connect(self.failed)
+        self.browser = QProcess(self)
+        self.browser.setStandardOutputFile(QProcess.nullDevice())
+        self.browser.setStandardErrorFile(QProcess.nullDevice())
+        self.browser.finished.connect(self.browser_finished)
+        self.browser.errorOccurred.connect(self.browser_error)
+        environment = QProcessEnvironment.systemEnvironment()
+        environment.insert('AWS_PAGER', '')
+        environment.insert('AWS_CLI_AUTO_PROMPT', 'off')
+        self.browser.setProcessEnvironment(environment)
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        layout.addLayout(form)
+        self.profile = QLineEdit()
+        form.addRow('AWS CLI profile', self.profile)
+        self.method = QComboBox()
+        self.method.addItem('AWS console', False)
+        self.method.addItem('IAM Identity Center', True)
+        form.addRow('Browser sign-in', self.method)
+        self.status = QLabel('Choose an AWS CLI profile or sign in with your browser.')
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        buttons = QHBoxLayout()
+        layout.addLayout(buttons)
+        self.sign_in_button = QPushButton('Sign in in browser')
+        self.sign_in_button.clicked.connect(self.sign_in)
+        buttons.addWidget(self.sign_in_button)
+        self.check_button = QPushButton('Use credentials')
+        self.check_button.clicked.connect(self.check)
+        buttons.addWidget(self.check_button)
+        buttons.addStretch()
+        try:
+            self.profile.setText(selected_profile())
+        except CredentialError as error:
+            self.status.setText(str(error))
+        if self.environment_override:
+            self.status.setText('AWS credential variables are set and take precedence.')
+        elif self.profile_override:
+            self.status.setText('The AWS profile is set by the environment.')
+        self.update_buttons()
+
+    def update_buttons(self):
+        self.profile.setEnabled(not (self.busy or self.environment_override or self.profile_override))
+        self.method.setEnabled(not (self.busy or self.environment_override))
+        self.sign_in_button.setEnabled(not (self.busy or self.environment_override))
+        self.check_button.setEnabled(not self.busy)
+
+    def sign_in(self):
+        try:
+            command = browser_command(self.profile.text(), self.method.currentData())
+        except (CredentialError, OSError, RuntimeError) as error:
+            self.failed(str(error))
+            return
+        self.busy = True
+        self.update_buttons()
+        self.status.setText('Complete sign-in in your browser.')
+        self.browser.start(command[0], command[1:])
+        self.browser.closeWriteChannel()
+
+    def browser_error(self, error):
+        if self.busy and error == QProcess.ProcessError.FailedToStart:
+            self.failed('Could not start the AWS CLI.')
+
+    def browser_finished(self, code, _status):
+        if not self.busy:
+            return
+        if code == 0:
+            self.check()
+        else:
+            self.failed('AWS browser sign-in failed. Console sign-in requires AWS CLI v2.32 or later. '
+                        'For IAM Identity Center, configure the profile with aws configure sso first. '
+                        'Run the sign-in command in a terminal if the AWS CLI needs additional input.')
+
+    def check(self):
+        self.busy = True
+        self.update_buttons()
+        self.status.setText('Checking the AWS credential source…')
+        self.check_worker.run_worker(sys.executable, [
+            '-m', 'viewer.aws_credentials', f'--profile={self.profile.text()}', '--save-profile',
+        ])
+
+    def checked(self, result):
+        self.busy = False
+        self.update_buttons()
+        expires = result['expires']
+        text = f'Credentials available from {result["source"]}.'
+        if expires:
+            text += f' Current session expires {expires}.'
+        self.status.setText(text)
+
+    def failed(self, message):
+        self.busy = False
+        self.update_buttons()
+        self.status.setText(message)
+
+    def stop(self):
+        self.busy = False
+        self.check_worker.stop()
+        if self.browser.state() != QProcess.ProcessState.NotRunning:
+            self.browser.terminate()
+            if not self.browser.waitForFinished(500):
+                self.browser.kill()
+                self.browser.waitForFinished(500)
+
+class DownloadOptionsDialog(QDialog):
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+        self.setWindowTitle('Download options')
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        layout.addLayout(form)
+        self.method = QComboBox()
+        for key, provider in PROVIDERS.items():
+            self.method.addItem(provider.label, key)
+        self.method.setCurrentIndex(self.method.findData(window.download_provider))
+        form.addRow('Download method', self.method)
+        self.paid = QWidget()
+        paid_layout = QVBoxLayout(self.paid)
+        self.credentials = AwsCredentialsPanel(self.paid)
+        paid_layout.addWidget(self.credentials)
+        self.usage = QLabel()
+        self.usage.setWordWrap(True)
+        paid_layout.addWidget(self.usage)
+        fields = QFormLayout()
+        paid_layout.addLayout(fields)
+        self.limits = {}
+        for key, label, minimum, maximum, decimals in (
+            ('monthly_usd', 'Monthly estimated dollar limit', .001, 10000, 3),
+            ('monthly_gib', 'Monthly transfer limit (GiB)', .001, 100000, 3),
+            ('usd_per_gib', 'Estimated transfer rate ($/GiB)', .01, 100, 3),
+        ):
+            field = QDoubleSpinBox()
+            field.setDecimals(decimals)
+            field.setRange(minimum, maximum)
+            fields.addRow(label, field)
+            self.limits[key] = field
+        layout.addWidget(self.paid)
+        self.error = QLabel()
+        self.error.setWordWrap(True)
+        layout.addWidget(self.error)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.save)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.method.currentIndexChanged.connect(self.update_method)
+        self.update_method()
+
+    def update_method(self):
+        paid = self.method.currentData() == PAID_PROVIDER
+        self.paid.setVisible(paid)
+        self.error.clear()
+        if paid:
+            try:
+                usage = paid_ledger().summary()
+                for key, field in self.limits.items():
+                    field.setValue(usage['settings'][key])
+                self.usage.setText(
+                    f'{usage["month"]} usage · ${usage["estimate_usd"]:,.4f} estimated · '
+                    f'{usage["budgeted_bytes"] / 1024**3:,.3f} GiB reserved · {usage["requests"]:,} requests. '
+                    'Limits apply to Terrain’s ledger.')
+            except (OSError, sqlite3.Error):
+                self.error.setText('Could not read the local AWS usage ledger.')
+        self.adjustSize()
+
+    def save(self):
+        method = self.method.currentData()
+        try:
+            if method == PAID_PROVIDER:
+                paid_ledger().configure({key: field.value() for key, field in self.limits.items()})
+            save_download_method(method)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            self.error.setText(f'Could not save download options. {error}')
+            return
+        self.window.set_download_provider(method)
+        self.accept()
+
+    def done(self, result):
+        self.credentials.stop()
+        super().done(result)
+
+
+def paid_cost_text(tiles):
+    sizes = [tile['size'] for tile in tiles]
+    estimate = paid_estimate(tiles)
+    return (f'Estimated AWS charges · ${estimate:,.6f} for up to {sum(sizes) / 1024**2:,.1f} MiB, '
+            'including size checks. Actual charges depend on AWS billing.')
+
+
+def log_download_errors(operation, errors):
+    for error in errors:
+        print(f'Terrain download ({operation}): {error}', file=sys.stderr, flush=True)
+
+
 def download_tile_items(tile, checked):
     name = QTableWidgetItem(tile['name'])
     name.setToolTip(tile['title'] or tile['name'])
@@ -233,11 +444,13 @@ class DownloadDialog(QDialog):
         layout = QVBoxLayout(self)
         form = QFormLayout()
         layout.addLayout(form)
-        self.provider = QComboBox()
-        for key, provider in PROVIDERS.items():
-            self.provider.addItem(provider.label, key)
-        self.provider.currentIndexChanged.connect(self.clear_results)
-        form.addRow('Method', self.provider)
+        self.method_label = QLabel()
+        options = QPushButton('Options…')
+        options.clicked.connect(window.choose_download_options)
+        method_row = QHBoxLayout()
+        method_row.addWidget(self.method_label, 1)
+        method_row.addWidget(options)
+        form.addRow('Method', method_row)
         self.center = QLineEdit()
         self.center.setPlaceholderText('Latitude, longitude')
         self.center.returnPressed.connect(self.search)
@@ -260,6 +473,22 @@ class DownloadDialog(QDialog):
         folder.addWidget(self.directory, 1)
         folder.addWidget(self.browse)
         form.addRow('Save to', folder)
+        self.object_key = QLineEdit()
+        self.object_key.setPlaceholderText('Projects/…/tile.laz')
+        self.object_limit = QDoubleSpinBox()
+        self.object_limit.setRange(.01, 100000.)
+        self.object_limit.setValue(256.)
+        self.object_limit.setSuffix(' MiB max')
+        self.add_key = QPushButton('Add to list')
+        self.add_key.clicked.connect(self.add_s3_key)
+        self.object_row = QWidget()
+        object_layout = QHBoxLayout(self.object_row)
+        object_layout.setContentsMargins(0, 0, 0, 0)
+        object_layout.addWidget(self.object_key, 1)
+        object_layout.addWidget(self.object_limit)
+        object_layout.addWidget(self.add_key)
+        self.form = form
+        form.addRow('Exact S3 object key', self.object_row)
 
         self.search_button = QPushButton('Search')
         self.search_button.clicked.connect(self.search)
@@ -295,7 +524,7 @@ class DownloadDialog(QDialog):
         close = QPushButton('Close')
         close.clicked.connect(self.reject)
         actions.addWidget(close)
-        self.update_buttons()
+        self.set_method(window.download_provider)
 
     def fill_center(self):
         view = self.window.viewport
@@ -327,10 +556,40 @@ class DownloadDialog(QDialog):
         self.results.setRowCount(0)
         self.update_buttons()
 
+    def set_method(self, method):
+        if self.operation is None:
+            self.provider = method
+            self.method_label.setText(PROVIDERS[method].label)
+            self.form.setRowVisible(self.object_row, method == PAID_PROVIDER)
+            self.clear_results()
+
+    def add_s3_key(self):
+        try:
+            key = requester_pays_key(self.object_key.text().strip())
+        except ValueError as error:
+            self.show_status(str(error))
+            return
+        size = round(self.object_limit.value() * 1024**2)
+        tile = dict(name=key.rsplit('/', 1)[-1], locator=key, size=size, title=key, bounds=None)
+        with QSignalBlocker(self.results):
+            row = next((row for row, existing in enumerate(self.tiles) if existing['locator'] == key), None)
+            if row is None:
+                row = len(self.tiles)
+                self.tiles.append(tile)
+                self.results.setRowCount(len(self.tiles))
+            else:
+                self.tiles[row] = tile
+            name, amount = download_tile_items(tile, Qt.CheckState.Checked)
+            amount.setText(f'{size / 1024**2:,.2f} MiB max')
+            self.results.setItem(row, 0, name)
+            self.results.setItem(row, 1, amount)
+        self.update_buttons()
+        self.show_status('S3 will check the actual size before transferring this file.')
+
     def update_buttons(self):
         busy = self.operation is not None
-        for control in (self.provider, self.center, self.distance, self.use_view, self.search_button,
-                        self.directory, self.browse, self.results):
+        for control in (self.center, self.distance, self.use_view, self.search_button,
+                        self.directory, self.browse, self.results, self.object_row):
             control.setEnabled(not busy)
         checked = any(self.results.item(row, 0).checkState() == Qt.CheckState.Checked
                       for row in range(len(self.tiles)))
@@ -346,7 +605,7 @@ class DownloadDialog(QDialog):
         self.show_status(message)
         self.update_buttons()
         self.worker.run_worker(sys.executable, [
-            '-m', 'viewer.downloads', self.provider.currentData(), operation, *values,
+            '-m', 'viewer.downloads', self.provider, operation, *values,
         ])
 
     def search(self):
@@ -368,7 +627,7 @@ class DownloadDialog(QDialog):
         if not directory:
             self.show_status('Choose a folder for downloads.')
             return
-        selected = [json.dumps(tile) for row, tile in enumerate(self.tiles)
+        selected = [tile for row, tile in enumerate(self.tiles)
                     if self.results.item(row, 0).checkState() == Qt.CheckState.Checked]
         if selected:
             try:
@@ -376,8 +635,19 @@ class DownloadDialog(QDialog):
             except (OSError, RuntimeError, ValueError) as error:
                 self.show_status(f'Could not use the download folder. {error}')
                 return
+            if self.provider == PAID_PROVIDER:
+                try:
+                    estimate = paid_cost_text(selected)
+                except (OSError, sqlite3.Error):
+                    self.show_status('Could not read the AWS usage ledger.')
+                    return
+                answer = QMessageBox.question(self, 'Approve AWS download?', estimate,
+                                              QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                              QMessageBox.StandardButton.No)
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
             self.paths = []
-            self.run('download', [str(destination), *selected], 'Starting downloads…')
+            self.run('download', [str(destination), *(json.dumps(tile) for tile in selected)], 'Starting downloads…')
 
     def update_progress(self, received, total):
         if total:
@@ -408,7 +678,7 @@ class DownloadDialog(QDialog):
                     self.results.setItem(row, 0, name)
                     self.results.setItem(row, 1, size)
             message = (f'{len(self.tiles):,} tiles found. Check the tiles you want.'
-                       if self.tiles else 'No LAS or LAZ tiles found in this area.')
+                       if self.tiles else 'No downloadable tiles found in this area.')
             if payload['truncated']:
                 message += ' Reduce the search distance for a complete list.'
         else:
@@ -417,20 +687,30 @@ class DownloadDialog(QDialog):
             message = 'Cancelled. ' if payload.get('cancelled') else ''
             message += f'{len(self.paths):,} tiles available locally.'
             if errors:
-                message += f' {len(errors):,} failed. {errors[0]}'
+                log_download_errors(self.provider, errors)
+                message += f' {len(errors):,} failed. See terminal for details.'
         self.end_operation(message)
         if errors:
             self.status.setToolTip('\n'.join(errors))
 
     def failed(self, error):
-        self.end_operation('Operation cancelled.' if self.cancelling else error)
+        if self.cancelling:
+            self.end_operation('Operation cancelled.')
+            return
+        log_download_errors(f'{self.provider} {self.operation}', [error])
+        message = 'Tile search failed.' if self.operation == 'search' else 'Download failed.'
+        self.end_operation(f'{message} See terminal for details.')
+        self.status.setToolTip(error)
 
     def end_operation(self, message):
         self.operation = None
         self.cancelling = False
         self.progress.hide()
         self.show_status(message)
-        self.update_buttons()
+        if self.provider != self.window.download_provider:
+            self.set_method(self.window.download_provider)
+        else:
+            self.update_buttons()
 
     def open_downloads(self):
         if self.window.loading:
@@ -494,8 +774,7 @@ class NavigationDownloads:
         self.last_lookup = eye[:2].copy()
         self.query = search_bounds(*lonlat, .005)
         self.request_scene = self.window.viewport.tiles
-        dialog = self.window.download_dialog
-        self.provider = dialog.provider.currentData() if dialog is not None else next(iter(PROVIDERS))
+        self.provider = self.window.download_provider
         self.phase = 'search'
         self.window.statusBar().showMessage('Looking for a tile at the camera location…')
         self.run('search', json.dumps(self.query))
@@ -508,11 +787,16 @@ class NavigationDownloads:
         return bool(tiles) and tiles is self.request_scene and not self.window.loading
 
     def received(self, payload):
+        if 'paths' in payload:
+            log_download_errors(self.provider, payload['errors'])
         if not self.current_scene():
             self.phase = None
             return
         if self.phase == 'search':
-            self.offer(payload['tiles'])
+            if self.provider == self.window.download_provider:
+                self.offer(payload['tiles'])
+            else:
+                self.phase = None
         elif payload['paths']:
             self.phase = 'catalog'
             paths = list(map(Path, payload['paths']))
@@ -521,7 +805,11 @@ class NavigationDownloads:
             self.window.statusBar().showMessage(f'Checking {len(paths):,} downloaded tiles…')
             self.catalog.load(paths[0], catalog=paths)
         else:
-            self.failed(next(iter(payload['errors']), 'The tile could not be downloaded.'))
+            self.phase = None
+            if payload['errors']:
+                self.window.statusBar().showMessage('Tile download failed. See terminal for details.', 7000)
+            else:
+                self.window.update_tile_status()
 
     def offer(self, results):
         eye = self.uncovered_position()
@@ -572,6 +860,10 @@ class NavigationDownloads:
             table.setItem(row, 0, name)
             table.setItem(row, 1, size)
         layout.addWidget(table)
+        cost = QLabel()
+        cost.setWordWrap(True)
+        if self.provider == PAID_PROVIDER:
+            layout.addWidget(cost)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Yes | QDialogButtonBox.StandardButton.No)
         yes = buttons.button(QDialogButtonBox.StandardButton.Yes)
         yes.setDefault(True)
@@ -583,14 +875,26 @@ class NavigationDownloads:
             return [tile for row, tile in enumerate(tiles)
                     if table.item(row, 0).checkState() == Qt.CheckState.Checked]
 
-        table.itemChanged.connect(lambda: yes.setEnabled(bool(checked_tiles())))
+        def update_confirmation():
+            selected = checked_tiles()
+            yes.setEnabled(bool(selected))
+            if self.provider == PAID_PROVIDER:
+                try:
+                    cost.setText(paid_cost_text(selected) if selected else '')
+                except (OSError, sqlite3.Error):
+                    cost.setText('Could not read the AWS usage ledger.')
+                    yes.setEnabled(False)
+
+        table.itemChanged.connect(update_confirmation)
+        update_confirmation()
         yes.setFocus()
-        prompt.resize(650, 115 + min(len(tiles), 10) * table.verticalHeader().defaultSectionSize())
+        prompt.resize(650, 150 + min(len(tiles), 10) * table.verticalHeader().defaultSectionSize())
         selected = checked_tiles() if prompt.exec() == QDialog.DialogCode.Accepted else []
         prompt.deleteLater()
         return selected
 
     def catalog_ready(self, payload):
+        log_download_errors('checking downloaded tiles', payload['errors'])
         self.phase = None
         if self.current_scene():
             self.ignored.update(self.completed[entry['path']] for entry in payload['tiles'])
@@ -601,9 +905,15 @@ class NavigationDownloads:
             self.window.statusBar().showMessage(message)
 
     def failed(self, message):
+        phase = self.phase
+        log_download_errors(f'{self.provider} {phase}', [message])
         self.phase = None
         if self.current_scene():
-            self.window.statusBar().showMessage(message, 5000)
+            summary = {
+                'search': 'Tile search failed.',
+                'catalog': 'Downloaded tiles could not be opened.',
+            }.get(phase, 'Tile download failed.')
+            self.window.statusBar().showMessage(f'{summary} See terminal for details.', 7000)
 
     def stop(self):
         self.timer.stop()
@@ -1575,6 +1885,8 @@ class TerrainWindow(QMainWindow):
         self.sidebar = None
         self.toast = None
         self.download_dialog = None
+        self.download_options_dialog = None
+        self.download_provider = download_method()
         self.navigation_downloads = None
         self.scene_crs = None
         self.georef = self.future = self.request = self.picked = None
@@ -1615,6 +1927,7 @@ class TerrainWindow(QMainWindow):
             file_menu = self.menuBar().addMenu('&File')
             file_menu.addAction(self.open_action)
             file_menu.addAction('&Download point clouds…', self.choose_download)
+            file_menu.addAction('Download options…', self.choose_download_options)
             close_action = QAction(self)
             close_action.setShortcut(keys.shortcuts['close'])
             close_action.triggered.connect(self.close)
@@ -1747,6 +2060,26 @@ class TerrainWindow(QMainWindow):
         self.download_dialog.raise_()
         self.download_dialog.activateWindow()
 
+    def choose_download_options(self):
+        if self.download_options_dialog is None:
+            self.download_options_dialog = DownloadOptionsDialog(self)
+            self.download_options_dialog.finished.connect(self.download_options_closed)
+        self.download_options_dialog.show()
+        self.download_options_dialog.raise_()
+        self.download_options_dialog.activateWindow()
+
+    def download_options_closed(self):
+        self.download_options_dialog = None
+
+    def set_download_provider(self, method):
+        if method == self.download_provider:
+            return
+        self.download_provider = method
+        if self.download_dialog is not None:
+            self.download_dialog.set_method(method)
+        self.navigation_downloads.last_lookup = None
+        self.navigation_downloads.ignored.clear()
+
     def open_files(self, paths):
         paths = list(dict.fromkeys(paths))
         if self.loading or not paths:
@@ -1878,7 +2211,7 @@ class TerrainWindow(QMainWindow):
         if skipped:
             notices.append(f'{skipped:,} saved with a different CRS. Open separately.')
         if errors:
-            notices.append(f'{len(errors):,} failed. {errors[0]}')
+            notices.append(f'{len(errors):,} failed. See terminal for details.')
         if notices:
             self.statusBar().showMessage(' '.join(notices), 7000)
         elif not new:
@@ -2416,6 +2749,8 @@ class TerrainWindow(QMainWindow):
             self.show_coordinates()
 
     def closeEvent(self, event):
+        if self.download_options_dialog is not None:
+            self.download_options_dialog.credentials.stop()
         if self.navigation_downloads is not None:
             self.navigation_downloads.stop()
         if self.download_dialog is not None:

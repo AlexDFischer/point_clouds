@@ -8,7 +8,7 @@ models, try a classifier on frozen features, and compare with fine-tuning
 when the labeled data supports it. The longer-term output is a set of
 candidates people can inspect. Terrain, the local viewer, is the first step
 toward preparing and reviewing the training data. The repository currently
-contains the viewer with free USGS downloads and a standalone S3 helper. Annotation,
+contains the viewer with free and Requester Pays USGS downloads. Annotation,
 dataset export, model selection, training, and inference are future work.
 
 - The owner reports about 200 known cave locations and about 200 reviewed
@@ -52,7 +52,8 @@ dataset export, model selection, training, and inference are future work.
 | [viewer/triangulation.py](viewer/triangulation.py) | CPU mesh worker using SciPy Delaunay and nearest-neighbor spacing. Builds and caches triangle indices and face block bounds. |
 | [viewer/tests/](viewer/tests/), [tests/test_aws_lidar.py](tests/test_aws_lidar.py) | Viewer unit tests, and separate AWS tests using a fake S3 connection. |
 | [viewer/downloads.py](viewer/downloads.py), [viewer/tests/test_downloads.py](viewer/tests/test_downloads.py) | Provider registry, background download worker, USGS TNMAccess implementation, and simulated HTTP tests. |
-| [aws_lidar.py](aws_lidar.py) | Standalone standard-library Requester Pays backend with SigV4, quoted downloads, and persistent SQLite usage. |
+| [viewer/aws_credentials.py](viewer/aws_credentials.py) | Environment-first AWS credential resolution, AWS CLI browser sign-in commands, and the local profile preference. |
+| [aws_lidar.py](aws_lidar.py) | Standard-library Requester Pays backend with SigV4, quoted downloads, and persistent SQLite usage. |
 
 ## Viewer data flow and invariants
 
@@ -131,9 +132,17 @@ NavigationDownloads uses the same worker when the camera moves outside
 the scene's tile bounds. It checks results against the current camera
 position and appends compatible tiles to the existing scene after
 confirmation, using the usual neighbor loader for GPU residency.
-The free TNMAccess provider needs no credentials. Requester Pays remains
-a separate Python helper until a future provider integrates its quoting
-and usage ledger.
+The free TNMAccess provider needs no credentials. The Requester Pays
+provider uses the same catalog for spatial queries and supports exact
+object keys independently of that catalog. It calls the S3 backend only
+after approval. Keep the approved size check before GET and reserve budget
+before every signed request. Method preferences and the usage ledger are
+stored under the user's Terrain config directory.
+
+The AWS panel in Download options uses the AWS CLI for console or Identity
+Center browser sign-in. Only the selected profile name is stored by Terrain.
+Resolve credentials on demand and keep them in worker memory. The worker
+used by **Use credentials** reports the source and expiration only.
 
 For AWS work, use the fake opener in the existing tests to verify request
 signing, reservations, and downloads. Keep credentials out of logs and
