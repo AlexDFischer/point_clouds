@@ -3,6 +3,8 @@ import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import ctypes
+from functools import lru_cache
 import hashlib
 from heapq import heapify, heappop, heappush
 import json
@@ -15,6 +17,7 @@ import tempfile
 import numpy as np
 
 from .full_resolution import VERTEX
+from .native_kernel import load_kernel
 from .spatial_tiles import GRID, block_ids
 from .viewer_config import mesh_settings
 
@@ -71,7 +74,16 @@ def edge_keys(faces):
     return ((lower << 32) | np.maximum(faces, other)).ravel()
 
 
-def grow_steep_faces(points, smooth, steep):
+@lru_cache(maxsize=1)
+def steep_face_kernel():
+    index = np.ctypeslib.ndpointer(dtype=np.intp, flags=('C_CONTIGUOUS', 'ALIGNED'))
+    counts = np.ctypeslib.ndpointer(dtype=np.uint32, flags=('C_CONTIGUOUS', 'ALIGNED', 'WRITEABLE'))
+    mask = np.ctypeslib.ndpointer(dtype=np.bool_, flags=('C_CONTIGUOUS', 'ALIGNED', 'WRITEABLE'))
+    return load_kernel('steep_faces', 'terrain_grow_steep_faces_v1',
+                       [ctypes.c_size_t, index, index, index, index, index, counts, mask, mask, index])
+
+
+def grow_steep_faces(points, smooth, steep, *, frontier_backend='auto'):
     """Accept steep triangles from the tile-wide boundary in priority order."""
     added = np.zeros(len(steep), dtype=bool)
     if not len(smooth) or not len(steep):
@@ -112,6 +124,16 @@ def grow_steep_faces(points, smooth, steep):
     priority = np.lexsort((c, b, a, rise, span))
     rank = np.empty_like(priority)
     rank[priority] = np.arange(len(priority))
+    kernel = steep_face_kernel() if frontier_backend == 'auto' else None
+    if kernel is None:
+        grow_frontier_python(priority, rank, edge_ids, order, starts, uses, queued, added)
+    else:
+        heap = np.empty_like(priority)
+        kernel(len(priority), priority, rank, edge_ids, order, starts, uses, queued, added, heap)
+    return added
+
+
+def grow_frontier_python(priority, rank, edge_ids, order, starts, uses, queued, added):
     frontier = rank[queued].tolist()
     heapify(frontier)
 
@@ -129,10 +151,12 @@ def grow_steep_faces(points, smooth, steep):
                     if not queued[neighbor]:
                         queued[neighbor] = True
                         heappush(frontier, int(rank[neighbor]))
-    return added
 
 
-def build_mesh(vertices, info, settings, progress=lambda count, total: None, *, workers=1):
+def build_mesh(vertices, info, settings, progress=lambda count, total: None, *, workers=1,
+               frontier_backend='auto'):
+    if frontier_backend not in ('auto', 'python'):
+        raise ValueError('Steep-face backend must be auto or python.')
     if workers < 1:
         raise ValueError('Select at least one triangulation worker.')
     faces = mesh_path(vertices, settings)
@@ -208,7 +232,7 @@ def build_mesh(vertices, info, settings, progress=lambda count, total: None, *, 
         if face_offsets[-1] and steep_offsets[-1]:
             smooth = np.memmap(staged_faces, mode='r', dtype=FACE, shape=(face_offsets[-1],))
             steep = np.memmap(staged_steep, mode='r', dtype=FACE, shape=(steep_offsets[-1],))
-            added = grow_steep_faces(points, smooth, steep)
+            added = grow_steep_faces(points, smooth, steep, frontier_backend=frontier_backend)
             if added.any():
                 staged_faces = Path(folder) / 'combined'
                 merged_offsets = np.zeros_like(face_offsets)
@@ -297,6 +321,8 @@ def main():
     parser.add_argument('info')
     parser.add_argument('settings')
     parser.add_argument('--workers', type=int, default=1)
+    parser.add_argument('--frontier-backend', choices=('auto', 'python'), default='auto',
+                        help='Use the optional compiled steep-face frontier or force the Python implementation.')
     args = parser.parse_args()
     if not 1 <= args.workers <= available_cores():
         parser.error(f'--workers must be between 1 and {available_cores()}')
@@ -311,7 +337,8 @@ def main():
                 print(json.dumps(dict(stage='Triangulating tile', count=count, total=total)), flush=True)
 
         settings = mesh_settings({'triangulation': json.loads(args.settings)}, 'Triangulation')
-        faces, count = build_mesh(args.vertices, json.loads(args.info), settings, progress, workers=args.workers)
+        faces, count = build_mesh(args.vertices, json.loads(args.info), settings, progress,
+                                  workers=args.workers, frontier_backend=args.frontier_backend)
         print(json.dumps(dict(faces=str(faces), count=count)), flush=True)
     except Exception as error:
         print(json.dumps(dict(error=str(error))), flush=True)

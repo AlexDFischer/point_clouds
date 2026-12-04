@@ -15,7 +15,7 @@ from .full_resolution import VERTEX, prepare
 from .spatial_tiles import prepare_spatial
 from .lidar_classes import PALETTE
 from .las_header import point_cloud_path
-from .viewer_config import headless_default_tile
+from .viewer_config import default_folder, folder_cache, read_settings
 
 VIEWER_DIR = Path(__file__).resolve().parent
 REPO_DIR = VIEWER_DIR.parent
@@ -266,7 +266,7 @@ class Renderer:
         if error:
             raise RuntimeError(f'OpenGL error 0x{error:04x} during {stage}')
 
-    def upload(self, path, info, blocks, count_classes=False):
+    def upload(self, path, info, blocks, count_classes=False, *, class_counts=None):
         self.UseProgram(self.program)
         count = info['count']
         if count > 2**31 - 1:
@@ -274,7 +274,10 @@ class Renderer:
         points = np.memmap(path, mode='r', dtype=VERTEX, shape=(count,))
         buffer = C.c_uint()
         self.GenBuffers(1, C.byref(buffer))
-        class_counts = np.zeros(256, dtype=np.int64)
+        if class_counts is None:
+            class_counts = np.zeros(256, dtype=np.int64)
+        else:
+            count_classes = False
         try:
             self.BindBuffer(0x8892, buffer)
             self.BufferData(0x8892, points.nbytes, None, 0x88e4)
@@ -615,17 +618,23 @@ def run_offscreen_benchmark(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('tile', nargs='?', type=Path, help='LAS/LAZ path (defaults to settings.yaml)')
-    parser.add_argument('--cache-dir', type=Path, default=REPO_DIR / '.cache/full-resolution')
+    parser.add_argument('tile', nargs='?', type=Path, help='Open one LAS/LAZ file instead of the local catalog')
+    parser.add_argument('--cache-dir', type=Path, help='Override the startup folder’s generated cache location')
+    parser.add_argument('--tile-dir', dest='tile_dirs', type=Path, action='append',
+                        help='Source folder for startup discovery. May be repeated.')
     parser.add_argument('--prepare-only', action='store_true', help='Decode or verify cache without opening a window')
     parser.add_argument('--benchmark', type=int, metavar='FRAMES', help='Measure this many orbit draws and exit')
     parser.add_argument('--offscreen', action='store_true', help='Use an offscreen SDL context for a benchmark')
     args = parser.parse_args()
     if (args.benchmark is not None and args.benchmark < 1) or (args.offscreen and not args.benchmark):
         parser.error('Benchmark frame count must be positive, and --offscreen requires --benchmark')
+    if args.tile is None and (args.prepare_only or args.benchmark is not None):
+        parser.error('Provide a LAS/LAZ file for --prepare-only or --benchmark.')
     try:
-        if args.tile is None and (args.prepare_only or args.offscreen):
-            args.tile = headless_default_tile(SETTINGS_PATH)
+        if (args.prepare_only or args.offscreen) and args.cache_dir is None:
+            folder = (args.tile_dirs[0].expanduser().resolve() if args.tile_dirs else
+                      default_folder(read_settings(SETTINGS_PATH), SETTINGS_PATH))
+            args.cache_dir = folder_cache(folder)
         if args.prepare_only:
             report_preparation(args.tile, args.cache_dir)
             print(f'Peak process RSS: {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024:.1f} MiB')

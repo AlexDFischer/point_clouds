@@ -7,7 +7,7 @@ import numpy as np
 
 from viewer.full_resolution import HEADER_BYTES, VERTEX
 from viewer.spatial_tiles import prepare_spatial
-from viewer.triangulation import build_mesh, cached_mesh, edge_keys, grow_steep_faces
+from viewer.triangulation import build_mesh, cached_mesh, edge_keys, grow_steep_faces, steep_face_kernel
 from viewer.viewer_config import MESH_DEFAULTS
 
 
@@ -95,3 +95,23 @@ class TriangulationTests(unittest.TestCase):
         smooth = np.array([[0, 1, 2], [1, 3, 4], [1, 3, 5]], dtype='<u4')
         steep = np.array([[1, 3, 0], [0, 1, 6], [0, 1, 7], [0, 7, 8], [9, 10, 11]], dtype='<u4')
         np.testing.assert_array_equal(grow_steep_faces(points, smooth, steep), [False, False, True, True, False])
+
+    def test_compiled_frontier_matches_python_for_shuffled_candidates(self):
+        if steep_face_kernel() is None:
+            self.skipTest('The optional steep-face kernel could not be built or loaded.')
+        rows, columns = np.indices((9, 9))
+        corners = (rows * 10 + columns).ravel()
+        faces = np.concatenate((
+            np.column_stack((corners, corners + 1, corners + 10)),
+            np.column_stack((corners + 1, corners + 11, corners + 10)),
+        )).astype('<u4')
+        rng = np.random.default_rng(30)
+        # Equal horizontal spans make the rise and vertex tie-breakers matter.
+        rows, columns = np.indices((10, 10))
+        points = np.column_stack((columns.ravel(), rows.ravel(), rng.integers(0, 5, 100)))
+        for seed_count in (1, 5, 30):
+            shuffled = rng.permutation(faces)
+            smooth, steep = shuffled[:seed_count], shuffled[seed_count:]
+            expected = grow_steep_faces(points, smooth, steep, frontier_backend='python')
+            self.assertTrue(expected.any())
+            np.testing.assert_array_equal(grow_steep_faces(points, smooth, steep), expected)

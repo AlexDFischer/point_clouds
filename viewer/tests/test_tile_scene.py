@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import numpy as np
 
 from viewer.spatial_tiles import Blocks
-from viewer.tile_scene import ScenePicker, nearby_tiles, tile_matrix
+from viewer.tile_scene import ScenePicker, TileBounds, tile_matrix
 
 
 class TileSceneTests(unittest.TestCase):
@@ -15,18 +15,19 @@ class TileSceneTests(unittest.TestCase):
         }
 
     def test_neighborhood_follows_vantage_across_edges_and_corners(self):
-        self.assertEqual(nearby_tiles(self.tiles, [0, 0, 200], 100), ('0,0',))
-        self.assertEqual(set(nearby_tiles(self.tiles, [49, 0, 200], 100)), {'0,0', '1,0'})
-        self.assertEqual(set(nearby_tiles(self.tiles, [49, 49, 0], 100)),
-                         {'0,0', '1,0', '0,1', '1,1'})
-        self.assertEqual(nearby_tiles(self.tiles, [100, 100, 0], 100), ('1,1',))
-        self.assertEqual(nearby_tiles(self.tiles, [500, 500, 0], 100), ())
-        self.assertEqual(nearby_tiles({'0,0': self.tiles['0,0']}, [500, 500, 0], 100), ('0,0',))
+        bounds = TileBounds(self.tiles)
+        self.assertEqual(bounds.neighborhood([0, 0, 200], 100), (('0,0',), True))
+        self.assertEqual(set(bounds.neighborhood([49, 0, 200], 100)[0]), {'0,0', '1,0'})
+        self.assertEqual(set(bounds.neighborhood([49, 49, 0], 100)[0]), {'0,0', '1,0', '0,1', '1,1'})
+        self.assertEqual(bounds.neighborhood([100, 100, 0], 100), (('1,1',), True))
+        self.assertEqual(bounds.neighborhood([500, 500, 0], 100), ((), False))
+        solo = TileBounds({'0,0': self.tiles['0,0']})
+        self.assertEqual(solo.neighborhood([500, 500, 0], 100), (('0,0',), False))
 
     def test_cap_applies_to_overlapping_tiles(self):
         overlap = {str(x): {'shift': np.array([x, 0, 0]), 'extents': np.array([100, 100, 20])}
                    for x in range(10)}
-        self.assertEqual(nearby_tiles(overlap, [2, 0, 0], 100), ('2', '1', '3', '0'))
+        self.assertEqual(TileBounds(overlap).neighborhood([2, 0, 0], 100)[0], ('2', '1', '3', '0'))
 
     def test_translated_matrix_projects_tile_vertices_in_scene(self):
         matrix = np.arange(16, dtype=np.float32).reshape(4, 4)

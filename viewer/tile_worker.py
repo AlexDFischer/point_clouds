@@ -9,17 +9,13 @@ import pdal
 
 from .full_resolution import prepare
 from .gps_time import format_gps_time
-from .las_header import header, point_cloud_path
+from .las_header import header, point_cloud_path, source_version
+from .local_tiles import catalog_local_tiles
 from .spatial_tiles import prepare_spatial
 
 
 def send(**message):
     print(json.dumps(message), flush=True)
-
-
-def source_version(path):
-    stat = path.stat()
-    return f'{stat.st_size}:{stat.st_mtime_ns}'
 
 
 def read_point(path, row):
@@ -44,11 +40,12 @@ def tile_srs(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('tile', type=Path)
+    parser.add_argument('tile', type=Path, nargs='?')
     parser.add_argument('cache_dir', type=Path)
     parser.add_argument('--point-index', type=int)
     parser.add_argument('--source-version')
     parser.add_argument('--catalog', type=Path, nargs='+')
+    parser.add_argument('--local-search')
     args = parser.parse_args()
 
     def stop(signum, frame):
@@ -56,6 +53,12 @@ def main():
 
     signal.signal(signal.SIGTERM, stop)
     try:
+        if args.local_search is not None:
+            query = json.loads(args.local_search)
+            send(tiles=catalog_local_tiles(args.cache_dir, query['directories'], tile_srs,
+                                           xy=query.get('xy'), signature=query.get('crs'),
+                                           include_remembered=query.get('include_remembered', True)))
+            return 0
         if args.catalog:
             tiles, errors = [], []
             for candidate in args.catalog:
@@ -66,6 +69,8 @@ def main():
                     errors.append(f'{candidate.name}: {error}')
             send(tiles=tiles, errors=errors)
             return 0
+        if args.tile is None:
+            raise ValueError('A LAS/LAZ file is required.')
         path = point_cloud_path(args.tile)
         version = source_version(path)
         if args.point_index is not None:

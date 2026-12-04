@@ -1,6 +1,5 @@
 """Read the viewer configuration without importing Qt or PDAL."""
 from pathlib import Path
-import subprocess
 import sys
 
 
@@ -24,11 +23,22 @@ def read_settings(path):
     return content
 
 
-def default_tile(content, path):
-    value = content.get('default_point_cloud')
+def default_folder(content, path):
+    value = content.get('default_folder', 'downloads/')
     if not isinstance(value, str) or not value.strip():
-        raise ValueError(f'{path.name} requires a default_point_cloud path.')
-    return path.parent / Path(value).expanduser()
+        raise ValueError(f'{path.name}: default_folder must be a directory path.')
+    return (path.resolve().parent.parent / Path(value).expanduser()).resolve()
+
+
+def folder_cache(folder):
+    return folder / '.cache' / 'full-resolution'
+
+
+def center_pick_backend(content, path):
+    backend = content.get('center_pick_backend', 'auto')
+    if backend not in ('auto', 'python'):
+        raise ValueError(f'{path.name}: center_pick_backend must be auto or python.')
+    return backend
 
 
 def sidebar_sections(content, path):
@@ -69,34 +79,3 @@ def mesh_settings(content, source):
     if type(count) is not int or count < 1:
         raise ValueError(f'{source}: triangulation.spacing_neighbors must be a positive integer.')
     return result
-
-def headless_default_tile(path):
-    try:
-        return default_tile(read_settings(path), path)
-    except ModuleNotFoundError as error:
-        if error.name != 'yaml':
-            raise
-
-    # The PDAL interpreter may lack PyYAML when the desktop interpreter is separate.
-    for python in ('python3', '/usr/bin/python3'):
-        try:
-            result = subprocess.run([python, str(Path(__file__).resolve()), str(path)],
-                                    capture_output=True, text=True)
-        except FileNotFoundError:
-            continue
-        if result.returncode == 0:
-            return Path(result.stdout.removesuffix('\n'))
-        if result.returncode == 1:
-            raise ValueError(result.stderr.strip())
-    raise ValueError(f'PyYAML is required to read {path.name}; install it or pass a tile path.')
-
-
-if __name__ == '__main__':
-    try:
-        config = Path(sys.argv[1])
-        print(default_tile(read_settings(config), config))
-    except ModuleNotFoundError:
-        sys.exit(2)
-    except (ValueError, OSError, RuntimeError) as error:
-        print(error, file=sys.stderr)
-        sys.exit(1)

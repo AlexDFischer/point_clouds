@@ -133,10 +133,11 @@ class TileCoordinates:
 
 
 class PointPicker:
-    def __init__(self, packed, info, blocks, classes):
+    def __init__(self, packed, info, blocks, classes, *, center_scan=None):
         self.points = np.memmap(packed, mode='r', dtype=VERTEX, shape=(info['count'],))
         self.blocks = blocks
         self.classes = frozenset(classes)
+        self.center_scan = center_scan
 
     def nearest_xy(self, xy):
         best_distance = np.inf
@@ -206,52 +207,71 @@ class PointPicker:
 
     def pick_ranges(self, matrix, size, pixel, hidden_mask, ranges, radius=None, *,
                     circle_radius=None, eye=None, ground_limit=None):
-        width, height = size
-        x, y = pixel
-        best = None
         circle_limit = None if circle_radius is None else circle_radius**2
+        # Only the navigation center path ranks by world distance. Keep screen
+        # and depth ranked picks on NumPy to preserve closely spaced ties.
+        native = (self.center_scan(self.points, matrix, size, pixel, hidden_mask,
+                                    circle_limit, eye, ground_limit)
+                  if self.center_scan is not None and eye is not None and circle_limit is not None
+                  and radius is None else None)
+        best = None
         for limit, start, count in ranges:
             if circle_limit is not None and limit > circle_limit:
                 break
             if radius is None and eye is None and best is not None and limit > best[0][0]:
                 break
-            for offset in range(start, start + count, 250_000):
-                records = self.points[offset:min(offset + 250_000, start + count)]
-                xyz = records['xyz']
-                w = xyz @ matrix[:3, 3] + matrix[3, 3]
-                divisor = np.where(w > 0, w, 1)
-                px = ((xyz @ matrix[:3, 0] + matrix[3, 0]) / divisor + 1) * (width / 2)
-                py = (1 - (xyz @ matrix[:3, 1] + matrix[3, 1]) / divisor) * (height / 2)
-                keep = ((w > 0) & (px >= 0) & (px <= width) & (py >= 0) & (py <= height)
-                        & ~hidden_mask[records['classification']])
-                dx, dy = px - x, py - y
-                if radius is not None:
-                    keep &= dx**2 + dy**2 <= radius**2
-                if circle_limit is not None:
-                    keep &= dx**2 + dy**2 <= circle_limit
-                if ground_limit is not None and keep.any():
-                    rows = np.flatnonzero(keep)
-                    origin, maximum = ground_limit
-                    xy = xyz[rows, :2] - origin
-                    keep[rows] = np.sum(xy**2, axis=1) <= maximum**2
-                selected = xyz[keep]
-                if not len(selected):
-                    continue
-                depth = (selected @ matrix[:3, 2] + matrix[3, 2]) / w[keep]
-                distance = dx[keep]**2 + dy[keep]**2
-                if eye is not None:
-                    primary, secondary = np.sum((selected - eye)**2, axis=1), distance
-                else:
-                    primary, secondary = (distance, depth) if radius is None else (depth, distance)
-                primary[np.abs(depth) > 1] = np.inf
-                nearest = primary.min()
-                if not np.isfinite(nearest):
-                    continue
-                ties = np.flatnonzero(primary == nearest)
-                index = ties[np.argmin(secondary[ties])]
-                rank = primary[index], secondary[index]
-                if best is None or rank < best[0]:
-                    result = (offset + int(np.flatnonzero(keep)[index]) if circle_radius is not None and eye is None
-                              else selected[index].astype(float))
-                    best = rank, result
-        return None if best is None else best[1]
+            if native is not None and 0 <= start <= start + count <= len(self.points):
+                hit = native.scan(start, count)
+            else:
+                hit = self._scan_numpy_range(matrix, size, pixel, hidden_mask, start, count,
+                                             radius, circle_limit, eye, ground_limit)
+            if hit is not None and (best is None or hit[0] < best[0]):
+                best = hit
+        if best is None:
+            return None
+        index = best[1]
+        return index if circle_radius is not None and eye is None else self.points['xyz'][index].astype(float)
+
+    def _scan_numpy_range(self, matrix, size, pixel, hidden_mask, start, count,
+                          radius, circle_limit, eye, ground_limit):
+        width, height = size
+        x, y = pixel
+        best = None
+        for offset in range(start, start + count, 250_000):
+            records = self.points[offset:min(offset + 250_000, start + count)]
+            xyz = records['xyz']
+            w = xyz @ matrix[:3, 3] + matrix[3, 3]
+            divisor = np.where(w > 0, w, 1)
+            px = ((xyz @ matrix[:3, 0] + matrix[3, 0]) / divisor + 1) * (width / 2)
+            py = (1 - (xyz @ matrix[:3, 1] + matrix[3, 1]) / divisor) * (height / 2)
+            keep = ((w > 0) & (px >= 0) & (px <= width) & (py >= 0) & (py <= height)
+                    & ~hidden_mask[records['classification']])
+            dx, dy = px - x, py - y
+            if radius is not None:
+                keep &= dx**2 + dy**2 <= radius**2
+            if circle_limit is not None:
+                keep &= dx**2 + dy**2 <= circle_limit
+            if ground_limit is not None and keep.any():
+                rows = np.flatnonzero(keep)
+                origin, maximum = ground_limit
+                xy = xyz[rows, :2] - origin
+                keep[rows] = np.sum(xy**2, axis=1) <= maximum**2
+            selected = xyz[keep]
+            if not len(selected):
+                continue
+            depth = (selected @ matrix[:3, 2] + matrix[3, 2]) / w[keep]
+            distance = dx[keep]**2 + dy[keep]**2
+            if eye is not None:
+                primary, secondary = np.sum((selected - eye)**2, axis=1), distance
+            else:
+                primary, secondary = (distance, depth) if radius is None else (depth, distance)
+            primary[np.abs(depth) > 1] = np.inf
+            nearest = primary.min()
+            if not np.isfinite(nearest):
+                continue
+            ties = np.flatnonzero(primary == nearest)
+            index = ties[np.argmin(secondary[ties])]
+            rank = primary[index], secondary[index]
+            if best is None or rank < best[0]:
+                best = rank, offset + int(np.flatnonzero(keep)[index])
+        return best

@@ -48,6 +48,7 @@ dataset export, model selection, training, and inference are future work.
 | [viewer/las_header.py](viewer/las_header.py), [viewer/tile_worker.py](viewer/tile_worker.py) | LAS header and path handling. The PDAL worker catalogs headers and CRS, prepares tiles, and reads individual source records. |
 | [viewer/full_resolution.py](viewer/full_resolution.py), [viewer/spatial_tiles.py](viewer/spatial_tiles.py) | PDAL streaming, versioned packed vertices, 32 × 32 spatial ordering, block bounds, culling, and source-row indices. |
 | [viewer/tile_scene.py](viewer/tile_scene.py), [viewer/minimap.py](viewer/minimap.py) | Tile neighborhood, per-tile matrix translation, cross-tile picking, and frustum geometry for the overview. |
+| [viewer/local_tiles.py](viewer/local_tiles.py) | SQLite index of local LAS/LAZ bounds, CRS, and file versions for lookup before remote discovery. |
 | [viewer/coordinates.py](viewer/coordinates.py), [viewer/gps_time.py](viewer/gps_time.py), [viewer/lidar_classes.py](viewer/lidar_classes.py) | PROJ transformations, point picking, LAS GPS time conversion, class labels, and palettes. |
 | [viewer/triangulation.py](viewer/triangulation.py) | CPU mesh worker using SciPy Delaunay and nearest-neighbor spacing. Builds and caches triangle indices and face block bounds. |
 | [viewer/tests/](viewer/tests/), [tests/test_aws_lidar.py](tests/test_aws_lidar.py) | Viewer unit tests, and separate AWS tests using a fake S3 connection. |
@@ -57,9 +58,11 @@ dataset export, model selection, training, and inference are future work.
 
 ## Viewer data flow and invariants
 
-1. **Open.** The initial file comes from `viewer/settings.yaml` or the CLI.
-   Multi-select uses a worker to read all headers and CRS metadata before
-   decoding points. The first readable compatible file establishes the
+1. **Open.** Startup catalogs LAS/LAZ files from the active source folders
+   and opens the largest compatible CRS group. A CLI file path opens
+   that file explicitly. The active folder holds downloads and its generated
+   cache by default. Multi-select uses a worker to read headers and CRS
+   metadata before decoding points. The first readable compatible file establishes the
    scene origin and initial view. A multi-tile scene requires matching
    horizontal and vertical CRS metadata. There is no reprojection during
    tile loading.
@@ -67,7 +70,7 @@ dataset export, model selection, training, and inference are future work.
    16-byte GPU-ready vertices, then orders a second copy by XY grid block.
    It sends JSON lines with progress or a result to Qt's `TileLoader`.
    Keep preparation and source-record reads outside the Qt event loop.
-   The default cache is `.cache/full-resolution/`. Cache keys identify the
+   The default cache is `downloads/.cache/full-resolution/`. Cache keys identify the
    resolved source path, size, modification time, and schema version.
 3. **Draw.** TerrainViewport uploads a tile's spatially ordered vertices
    into a VBO and shares the depth buffer across the tiles drawn in a
@@ -129,7 +132,10 @@ registry. Providers accept WGS 84 bounding boxes, return tile metadata,
 and download selected tiles to a chosen directory with a progress
 callback. The Qt process calls the worker with the selected provider key.
 NavigationDownloads uses the same worker when the camera moves outside
-the scene's tile bounds. It checks results against the current camera
+the scene's tile bounds, after checking the local tile index through
+the PDAL worker. The local index stores source bounds and uses the
+scene's horizontal and vertical CRS to compare projected coordinates.
+It checks results against the current camera
 position and appends compatible tiles to the existing scene after
 confirmation, using the usual neighbor loader for GPU residency.
 The free TNMAccess provider needs no credentials. The Requester Pays

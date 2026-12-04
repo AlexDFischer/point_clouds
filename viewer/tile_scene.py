@@ -16,21 +16,24 @@ def tile_matrix(matrix, shift):
     return adjusted
 
 
-def nearby_tiles(tiles, eye, edge_length):
-    """Return up to four tiles touching a one-tile-wide window about the eye."""
-    if len(tiles) <= 1:
-        return tuple(tiles)
-    eye = np.asarray(eye[:2], dtype=float)
-    half = edge_length / 2
-    distances = []
-    for path, tile in tiles.items():
-        center = tile['shift'][:2]
-        extent = tile['extents'][:2] / 2
-        delta = np.abs(center - eye)
-        if np.all(delta - extent < half):
-            edge_distance = np.maximum(delta - extent, 0)
-            distances.append((float(edge_distance @ edge_distance), float(delta @ delta), path))
-    return tuple(path for _, _, path in sorted(distances)[:4])
+class TileBounds:
+    def __init__(self, tiles):
+        self.paths = tuple(sorted(tiles))
+        self.centers = np.array([tiles[path]['shift'][:2] for path in self.paths]).reshape(-1, 2)
+        self.half_sizes = np.array([tiles[path]['extents'][:2] for path in self.paths]).reshape(-1, 2) / 2
+
+    def neighborhood(self, eye, edge_length):
+        """Return up to four nearby tiles and whether any tile covers the eye in XY."""
+        delta = np.abs(self.centers - eye[:2])
+        edges = delta - self.half_sizes
+        covered = bool(np.any(np.all(edges <= 0, axis=1)))
+        if len(self.paths) <= 1:
+            return self.paths, covered
+        candidates = np.flatnonzero(np.all(edges < edge_length / 2, axis=1))
+        edge_distance = np.sum(np.maximum(edges[candidates], 0)**2, axis=1)
+        center_distance = np.sum(delta[candidates]**2, axis=1)
+        order = np.lexsort((center_distance, edge_distance))[:4]
+        return tuple(self.paths[index] for index in candidates[order]), covered
 
 
 class ScenePicker:

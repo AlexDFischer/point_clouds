@@ -3,6 +3,11 @@ import struct
 from pathlib import Path
 
 
+def source_version(path):
+    stat = path.stat()
+    return f'{stat.st_size}:{stat.st_mtime_ns}'
+
+
 def header(path):
     with path.open('rb') as f:
         raw = f.read(393)

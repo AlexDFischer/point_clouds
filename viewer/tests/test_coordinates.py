@@ -6,6 +6,7 @@ import numpy as np
 
 from viewer.coordinates import PointPicker, parse_wgs84
 from viewer.full_resolution import VERTEX
+from viewer.point_scan import load_center_scan
 from viewer.spatial_tiles import Blocks
 
 
@@ -144,3 +145,57 @@ class PointPickerTests(unittest.TestCase):
                                                    [(0, 0, len(points))])
                     picked = picker.pick(matrix, (320, 200), pixel, {2}, 1, center=True)
                     np.testing.assert_array_equal(picked, reference)
+
+    def test_compiled_picker_matches_numpy(self):
+        from viewer.native_viewer import Camera
+
+        center_scan = load_center_scan()
+        if center_scan is None:
+            self.skipTest('The optional center picker could not be built or loaded.')
+
+        rng = np.random.default_rng(37)
+        points = np.zeros(10_000, dtype=VERTEX)
+        points['xyz'] = rng.uniform([-50, -50, -10], [50, 50, 10], (len(points), 3))
+        points['classification'] = rng.choice([0, 1, 255], len(points))
+        points.sort(order='xyz')
+        points[101] = points[100]
+        groups = points['xyz'].reshape(-1, 100, 3)
+        blocks = Blocks(np.arange(0, len(points) + 1, 100),
+                        groups.min(axis=1), groups.max(axis=1))
+        bounds = {'bounds': [-50, -50, -10, 50, 50, 10]}
+        camera = Camera(bounds, 1.6)
+        camera.fit(1.6, top=True)
+        size = (320, 200)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'points.bin'
+            points.tofile(path)
+            info = {'count': len(points)}
+            native = PointPicker(path, info, blocks, [0, 1, 255], center_scan=center_scan)
+            numpy = PointPicker(path, info, blocks, [0, 1, 255], center_scan=None)
+            for position in [(0, 0, 200), (7, -6, 7)]:
+                camera.position[:] = position
+                matrix = camera.matrix(1.6)
+                eye = camera.vantage()
+                limit = (np.array([0.3, 0.5]), 30.)
+                for ground in (None, limit):
+                    for pixel in [(0, 0), (160.5, 100.5), (319, 199),
+                                  (np.float64(90.1), 42.5)]:
+                        def picks(picker):
+                            return (picker.pick(matrix, size, pixel, {255}, 3, limit=ground),
+                                    picker.select(matrix, size, pixel, {255}, 10, limit=ground),
+                                    picker.pick_center(matrix, size, {255}, eye, 10, limit=ground))
+
+                        with self.subTest(position=position, bounded=ground is not None, pixel=pixel):
+                            for actual, expected in zip(picks(native), picks(numpy)):
+                                np.testing.assert_array_equal(actual, expected)
+
+            # Equal depths and distances select the first packed row.
+            identity = np.eye(4, dtype=np.float32)
+            hidden = np.zeros(256, dtype=bool)
+            tie = points[100]['xyz'] / 100
+            identity[3, :3] = -tie
+            identity[:3, :3] /= 100
+            for picker in (native, numpy):
+                hit = picker.pick_ranges(identity, size, (160, 100), hidden,
+                                         [(0, 100, 2)], circle_radius=10.)
+                self.assertEqual(hit, 100)

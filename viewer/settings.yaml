@@ -1,5 +1,6 @@
-# Path to the LAS/LAZ file opened at startup, relative to this file or absolute.
-default_point_cloud: "../point_clouds/USGS_LPC_NM_SouthEast_2018_D19_13S_ER_29500_50500.laz"
+# Startup project folder. Relative paths are resolved from the repository root.
+# File → Open folder switches folders for the current session.
+default_folder: downloads/
 
 # Listed top to bottom. Set expanded to false to start a section collapsed.
 # Restart Terrain to apply changes. Omitted sections follow in their default order.
@@ -47,6 +48,10 @@ point_size_px: 3
 
 # Prefer the nearest return to the vantage within this many pixels of screen center.
 navigation_center_radius_px: 10
+
+# auto uses the compiled center picker when available and otherwise uses NumPy.
+# python always uses the Python/NumPy picker. Restart Terrain after changing this.
+center_pick_backend: auto
 
 # Terrain builds candidate triangles in XY, using the lowest measured Z when
 # returns share the same XY. LAS classification plays no role. The first

@@ -1,5 +1,5 @@
 """Qt window, controls, and event loop for the GPU point-cloud viewport."""
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from importlib.util import find_spec
 import json
@@ -50,18 +50,22 @@ from .downloads import (
     requester_pays_key, save_download_method, search_bounds,
 )
 from .full_resolution import packed_path
-from .las_header import LAS_PATTERNS, point_cloud_path
+from .las_header import LAS_PATTERNS, point_cloud_path, source_version
 from .lidar_classes import class_label, format_share, palette_with_overrides
+from .local_tiles import crs_signature, remember_directories, startup_scene
 from .minimap import overview_frame, view_footprint
 from .native_viewer import DEFAULT_POINT_SIZE, Camera, Renderer, REPO_DIR, SETTINGS_PATH, benchmark_tile, coordinate_rows
+from .point_scan import load_center_scan
 from .spatial_tiles import Blocks, source_row_dtype, source_rows_path, spatial_path
-from .tile_scene import ScenePicker, nearby_tiles, tile_contains_xy, tile_extents, tile_matrix
+from .tile_scene import ScenePicker, TileBounds, tile_contains_xy, tile_extents, tile_matrix
 from .triangulation import available_cores, cached_mesh, mesh_path
-from .viewer_config import default_tile, mesh_settings, read_settings, sidebar_sections
+from .viewer_config import center_pick_backend, default_folder, folder_cache, mesh_settings, read_settings, sidebar_sections
 
 
-def crs_signature(srs):
-    return srs.get('horizontal'), srs.get('vertical')
+def map_source_rows(payload):
+    total = payload['info']['count']
+    payload['source_rows'] = np.memmap(
+        source_rows_path(payload['vertices']), mode='r', dtype=source_row_dtype(total), shape=(total,))
 
 
 class ViewerSettings:
@@ -118,6 +122,8 @@ class ViewerSettings:
             raise ValueError(f'{path.name}: {error}') from error
         self.selection_radius = self.read_radius(content, path, 'selection_radius_px')
         self.navigation_center_radius = self.read_radius(content, path, 'navigation_center_radius_px')
+        self.center_pick_backend = center_pick_backend(content, path)
+        self.default_folder = default_folder(content, path)
         self.point_size = content.get('point_size_px', DEFAULT_POINT_SIZE)
         if type(self.point_size) is not int or not 1 <= self.point_size <= self.MAX_POINT_SIZE:
             raise ValueError(f'{path.name}: point_size_px must be an integer from 1 to {self.MAX_POINT_SIZE}.')
@@ -154,13 +160,18 @@ class TileLoader(QProcess):
         self.finished.connect(self.finished_loading)
         self.errorOccurred.connect(self.process_error)
 
-    def load(self, path, point_index=None, source_version=None, *, catalog=None):
+    def load(self, path=None, point_index=None, source_version=None, *, catalog=None, local_search=None):
         python = os.environ.get('POINT_CLOUD_PDAL_PYTHON') or sys.executable
-        arguments = ['-m', 'viewer.tile_worker', str(path), str(self.cache_dir.resolve())]
+        arguments = ['-m', 'viewer.tile_worker']
+        if path is not None:
+            arguments.append(str(path))
+        arguments.append(str(self.cache_dir.resolve()))
         if point_index is not None:
             arguments += ['--point-index', str(point_index), '--source-version', source_version]
         if catalog:
             arguments += ['--catalog', *map(str, catalog)]
+        if local_search is not None:
+            arguments += ['--local-search', json.dumps(local_search)]
         self.run_worker(python, arguments)
 
     def run_worker(self, python, arguments):
@@ -466,7 +477,7 @@ class DownloadDialog(QDialog):
         self.distance.setSuffix(' km')
         self.distance.setToolTip('Distance from the center to each side of the search area')
         form.addRow('Search distance', self.distance)
-        self.directory = QLineEdit(str(REPO_DIR / 'point_clouds'))
+        self.directory = QLineEdit(str(window.tile_directories[0]))
         self.browse = QPushButton('Browse…')
         self.browse.clicked.connect(self.choose_directory)
         folder = QHBoxLayout()
@@ -683,6 +694,7 @@ class DownloadDialog(QDialog):
                 message += ' Reduce the search distance for a complete list.'
         else:
             self.paths = [Path(path) for path in payload['paths']]
+            self.window.remember_tile_directories(self.paths)
             errors = payload['errors']
             message = 'Cancelled. ' if payload.get('cancelled') else ''
             message += f'{len(self.paths):,} tiles available locally.'
@@ -732,6 +744,9 @@ class NavigationDownloads:
         self.catalog = TileLoader(cache_dir, window)
         self.catalog.ready.connect(self.catalog_ready)
         self.catalog.failed.connect(self.failed)
+        self.local = TileLoader(cache_dir, window)
+        self.local.ready.connect(self.local_ready)
+        self.local.failed.connect(self.local_failed)
         self.scene = self.request_scene = None
         self.previous = self.last_lookup = None
         self.ignored = set()
@@ -739,12 +754,9 @@ class NavigationDownloads:
 
     def uncovered_position(self):
         view = self.window.viewport
-        if self.window.loading or not view.tiles or self.window.georef.transform is None:
+        if self.window.loading or not view.tiles or not self.window.scene_crs[0]:
             return None
-        eye = view.camera.vantage()
-        if any(tile_contains_xy(tile, eye[:2]) for tile in view.tiles.values()):
-            return None
-        return eye
+        return None if view.covered_by_tile else view.camera.vantage()
 
     def observe(self):
         view = self.window.viewport
@@ -768,12 +780,51 @@ class NavigationDownloads:
         eye = self.uncovered_position()
         if eye is None or self.phase is not None:
             return
+        self.last_lookup = eye[:2].copy()
+        self.local_position = self.last_lookup
+        self.request_scene = self.window.viewport.tiles
+        directories = set(map(str, self.window.tile_directories))
+        directories.update(str(Path(path).parent) for path in self.request_scene)
+        self.phase = 'local'
+        self.window.statusBar().showMessage('Checking for a local tile…')
+        self.local.load(local_search={
+            'directories': sorted(directories),
+            'xy': (eye[:2] + self.window.georef.origin[:2]).tolist(),
+            'crs': self.window.scene_crs,
+            'include_remembered': False,
+        })
+
+    def local_ready(self, payload):
+        self.phase = None
+        if not self.current_scene():
+            return
+        eye = self.uncovered_position()
+        if eye is None:
+            self.window.update_tile_status()
+            return
+        world_xy = eye[:2] + self.window.georef.origin[:2]
+        matches = []
+        for entry in payload['tiles']:
+            xmin, ymin, _, xmax, ymax, _ = entry['info']['bounds']
+            if entry['path'] not in self.request_scene and xmin <= world_xy[0] <= xmax and ymin <= world_xy[1] <= ymax:
+                matches.append(entry)
+        if matches:
+            self.window.append_local_tiles(matches, [])
+        elif np.linalg.norm(eye[:2] - self.local_position) > max(1., self.window.viewport.tile_edge * .02):
+            self.timer.start()
+        else:
+            self.remote_lookup(eye)
+
+    def local_failed(self, message):
+        log_download_errors('local tile index', [message])
+        self.local_ready({'tiles': []})
+
+    def remote_lookup(self, eye):
         lonlat = self.window.georef.lonlat(eye)
         if lonlat is None:
+            self.window.update_tile_status()
             return
-        self.last_lookup = eye[:2].copy()
         self.query = search_bounds(*lonlat, .005)
-        self.request_scene = self.window.viewport.tiles
         self.provider = self.window.download_provider
         self.phase = 'search'
         self.window.statusBar().showMessage('Looking for a tile at the camera location…')
@@ -789,6 +840,7 @@ class NavigationDownloads:
     def received(self, payload):
         if 'paths' in payload:
             log_download_errors(self.provider, payload['errors'])
+            self.window.remember_tile_directories(map(Path, payload['paths']))
         if not self.current_scene():
             self.phase = None
             return
@@ -838,9 +890,7 @@ class NavigationDownloads:
             self.phase = None
             self.window.update_tile_status()
             return
-        dialog = self.window.download_dialog
-        directory = dialog.directory.text().strip() if dialog is not None else ''
-        directory = directory or str(REPO_DIR / 'point_clouds')
+        directory = str(self.window.tile_directories[0])
         self.phase = 'download'
         self.window.statusBar().showMessage(f'Downloading {len(selected):,} tiles…')
         self.run('download', directory, *(json.dumps(tile) for tile in selected))
@@ -898,7 +948,7 @@ class NavigationDownloads:
         self.phase = None
         if self.current_scene():
             self.ignored.update(self.completed[entry['path']] for entry in payload['tiles'])
-            self.window.append_downloaded_tiles(payload['tiles'], self.download_errors + payload['errors'])
+            self.window.append_local_tiles(payload['tiles'], self.download_errors + payload['errors'])
 
     def show_progress(self, message):
         if self.current_scene():
@@ -919,6 +969,7 @@ class NavigationDownloads:
         self.timer.stop()
         self.worker.stop()
         self.catalog.stop()
+        self.local.stop()
 
 
 class TileOverview(QWidget):
@@ -931,9 +982,11 @@ class TileOverview(QWidget):
         self.tiles = {}
         self.in_view = ()
         self.ground_radius = None
+        self.projected_map = self.map_background = None
 
     def set_tiles(self, tiles):
         self.tiles = tiles
+        self.projected_map = self.map_background = None
         if not tiles:
             self.matrix = self.eye = None
             self.in_view = ()
@@ -957,6 +1010,9 @@ class TileOverview(QWidget):
         center, scale = overview_frame(self.extents, self.eye - self.map_center[:2], size)
         center += self.map_center[:2]
         factor = scale * size / 2
+        key = (self.width(), self.height(), self.devicePixelRatioF(), *center, factor)
+        if self.projected_map is not None and self.projected_map[0] == key:
+            return self.projected_map[1:]
 
         def project(x, y):
             return QPointF(map_x + size/2 + (x-center[0])*factor,
@@ -967,6 +1023,8 @@ class TileOverview(QWidget):
             x, y = tile['shift'][:2]
             half_x, half_y = tile['extents'][:2] / 2
             boxes[path] = QRectF(project(x - half_x, y + half_y), project(x + half_x, y - half_y))
+        self.projected_map = key, project, factor, boxes
+        self.map_background = None
         return project, factor, boxes
 
     def contextMenuEvent(self, event):
@@ -993,10 +1051,18 @@ class TileOverview(QWidget):
         if self.matrix is None or not self.tiles:
             return
         project, factor, boxes = self.map_geometry()
-        for box in boxes.values():
-            painter.fillRect(box, QColor('#626d76'))
-            painter.setPen(QPen(QColor('#16232b'), 1))
-            painter.drawRect(box)
+        if self.map_background is None:
+            dpr = self.devicePixelRatioF()
+            self.map_background = QPixmap(round(self.width() * dpr), round(self.height() * dpr))
+            self.map_background.setDevicePixelRatio(dpr)
+            self.map_background.fill(Qt.GlobalColor.transparent)
+            background = QPainter(self.map_background)
+            background.setRenderHint(QPainter.RenderHint.Antialiasing)
+            background.setBrush(QColor('#626d76'))
+            background.setPen(QPen(QColor('#16232b'), 1))
+            background.drawRects(list(boxes.values()))
+            background.end()
+        painter.drawPixmap(0, 0, self.map_background)
         painter.save()
         if self.ground_radius is not None:
             limit = QPainterPath()
@@ -1417,6 +1483,7 @@ class TerrainViewport(QOpenGLWidget):
         self.tiles = {}
         self.neighbors = {}
         self.neighbor_renderers = {}
+        self.scene_bounds = None
         self.wanted_tiles = ()
         self.drawn_tiles = ()
         self.failed_tiles = set()
@@ -1494,6 +1561,8 @@ class TerrainViewport(QOpenGLWidget):
     def update_scene_bounds(self):
         first = next(iter(self.tiles.values()))
         self.tile_edge = max(first['extents'][:2])
+        self.scene_bounds = TileBounds(self.tiles)
+        self.neighborhood_eye = None
         self.camera.scene_far = self.tile_edge * 2 + max(
             abs(tile['shift'][2]) + tile['extents'][2] / 2 for tile in self.tiles.values()
         ) if len(self.tiles) > 1 else 0.
@@ -1525,16 +1594,29 @@ class TerrainViewport(QOpenGLWidget):
                 self.camera.set_reference(first['shift'], first['extents'])
             self.update_neighborhood()
         else:
-            self.camera = None
-            self.wanted_tiles = self.drawn_tiles = ()
-            self.drawn_faces = frozenset()
-            self.presented_frames.clear()
-            self.held.clear()
-            self.frame_timer.stop()
+            self.clear_scene()
+        self.update()
+
+    def clear_scene(self):
+        self.tiles = {}
+        self.neighbors.clear()
+        self.failed_tiles.clear()
+        self.tile = self.camera = self.pending = None
+        self.scene_bounds = self.orbit_pivot = None
+        self.selected_vertex = self.selected_path = None
+        self.wanted_tiles = self.drawn_tiles = ()
+        self.drawn_faces = frozenset()
+        self.presented_frames.clear()
+        self.held.clear()
+        self.frame_timer.stop()
         self.update()
 
     def update_neighborhood(self):
-        self.wanted_tiles = nearby_tiles(self.tiles, self.camera.vantage(), self.tile_edge)
+        eye = self.camera.vantage()[:2]
+        if self.neighborhood_eye is not None and np.array_equal(self.neighborhood_eye, eye):
+            return
+        self.neighborhood_eye = eye.copy()
+        self.wanted_tiles, self.covered_by_tile = self.scene_bounds.neighborhood(eye, self.tile_edge)
         self.failed_tiles.intersection_update(self.wanted_tiles)
         for path in self.neighbors.keys() - set(self.wanted_tiles):
             del self.neighbors[path]
@@ -1572,6 +1654,16 @@ class TerrainViewport(QOpenGLWidget):
     def schedule_tile(self, payload):
         self.pending = payload
         self.update()
+
+    def upload_resident(self, renderer, payload):
+        tile = self.tiles[payload['path']]
+        vertices = payload['vertices']
+        if 'source_rows' not in payload:
+            map_source_rows(payload)
+        counts = tile.get('class_counts') if tile.get('classified_vertices') == vertices else None
+        renderer.upload(vertices, payload['info'], payload['blocks'], count_classes=True, class_counts=counts)
+        tile['class_counts'] = renderer.class_counts
+        tile['classified_vertices'] = vertices
 
     def paintGL(self):
         if self.renderer is None:
@@ -1618,10 +1710,14 @@ class TerrainViewport(QOpenGLWidget):
         for path in self.neighbor_renderers.keys() - set(self.wanted_tiles):
             self.neighbor_renderers.pop(path).close()
         if anchor not in self.wanted_tiles:
+            if self.renderer.count and self.tile is not None:
+                # Existing picks may still reference this payload. Preserve their
+                # mappings while dropping the viewport's references to them.
+                self.tile = {key: value for key, value in self.tile.items() if key not in ('picker', 'source_rows')}
             self.renderer.clear_tile()
         elif not self.renderer.count and anchor not in self.failed_tiles:
             try:
-                self.renderer.upload(self.tile['vertices'], self.tile['info'], self.tile['blocks'], count_classes=True)
+                self.upload_resident(self.renderer, self.tile)
             except (OSError, ValueError, RuntimeError) as error:
                 self.neighbor_failed.emit(anchor, str(error))
 
@@ -1632,7 +1728,7 @@ class TerrainViewport(QOpenGLWidget):
                 renderer = None
                 try:
                     renderer = Renderer(self.renderer.lookup, palette=self.keys.palette)
-                    renderer.upload(payload['vertices'], payload['info'], payload['blocks'], count_classes=True)
+                    self.upload_resident(renderer, payload)
                     self.neighbor_renderers[path] = renderer
                 except (OSError, ValueError, RuntimeError) as error:
                     if renderer is not None:
@@ -1882,6 +1978,7 @@ class TerrainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle('Terrain')
         self.viewport = TerrainViewport(keys, args.benchmark)
+        self.center_scan = load_center_scan() if keys.center_pick_backend == 'auto' and not args.benchmark else None
         self.sidebar = None
         self.toast = None
         self.download_dialog = None
@@ -1896,18 +1993,27 @@ class TerrainWindow(QMainWindow):
         self.click_id = self.click_request = self.click_future = None
         self.details_pending = self.details_request = None
         self.pick_worker = None
-        self.loader = TileLoader(args.cache_dir, self)
-        self.catalog_loader = TileLoader(args.cache_dir, self)
-        self.neighbor_loader = TileLoader(args.cache_dir, self)
+        source_dirs = getattr(args, 'tile_dirs', None)
+        self.tile_directories = tuple(path.expanduser().resolve()
+                                      for path in (source_dirs or (keys.default_folder,)))
+        cache_dir = args.cache_dir or folder_cache(self.tile_directories[0])
+        self.loader = TileLoader(cache_dir, self)
+        self.catalog_loader = TileLoader(cache_dir, self)
+        self.neighbor_loader = TileLoader(cache_dir, self)
         self.pending_catalog = None
+        self.opening_local_catalog = False
+        self.startup_crs_skipped = 0
         self.neighbor_job = None
-        self.details_loader = TileLoader(args.cache_dir, self)
-        self.mesh_loader = TileLoader(args.cache_dir, self)
-        self.mesh_prepare = TileLoader(args.cache_dir, self)
+        self.prepared_neighbors = OrderedDict()
+        self.details_loader = TileLoader(cache_dir, self)
+        self.mesh_loader = TileLoader(cache_dir, self)
+        self.mesh_prepare = TileLoader(cache_dir, self)
         self.mesh_job = None
+        self.mesh_panel_path = None
         self.details_loader.ready.connect(self.show_point_details)
         self.details_loader.failed.connect(self.point_details_failed)
-        self.directory = args.tile.parent if args.tile.parent.is_dir() else REPO_DIR
+        folder = args.tile.parent if args.tile is not None else self.tile_directories[0]
+        self.directory = folder if folder.is_dir() else REPO_DIR
         self.loading = False
         self.open_action = QAction('&Open…', self)
         self.open_action.setShortcut(keys.shortcuts['open_file'])
@@ -1923,9 +2029,10 @@ class TerrainWindow(QMainWindow):
             self.viewport.benchmark_finished.connect(QApplication.instance().exit,
                                                      Qt.ConnectionType.QueuedConnection)
         else:
-            self.navigation_downloads = NavigationDownloads(self, args.cache_dir)
+            self.navigation_downloads = NavigationDownloads(self, cache_dir)
             file_menu = self.menuBar().addMenu('&File')
             file_menu.addAction(self.open_action)
+            file_menu.addAction('Open &folder…', self.choose_folder)
             file_menu.addAction('&Download point clouds…', self.choose_download)
             file_menu.addAction('Download options…', self.choose_download_options)
             close_action = QAction(self)
@@ -2014,7 +2121,7 @@ class TerrainWindow(QMainWindow):
         self.neighbor_loader.ready.connect(self.neighbor_ready)
         self.neighbor_loader.failed.connect(self.neighbor_load_failed)
         self.viewport.load_failed.connect(self.load_failed)
-        QTimer.singleShot(0, lambda: self.open_file(args.tile))
+        QTimer.singleShot(0, self.open_local_catalog if args.tile is None else lambda: self.open_file(args.tile))
         QTimer.singleShot(1500, self.check_context)
 
     def update_fps(self):
@@ -2050,6 +2157,60 @@ class TerrainWindow(QMainWindow):
         if names:
             self.open_files(map(Path, names))
         self.viewport.setFocus()
+
+    def choose_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, 'Open Terrain folder', str(self.tile_directories[0]))
+        if folder:
+            self.open_folder(Path(folder))
+        self.viewport.setFocus()
+
+    def open_folder(self, folder):
+        nav = self.navigation_downloads
+        dialog = self.download_dialog
+        if (self.loading or self.mesh_job is not None or nav.phase in ('download', 'catalog')
+                or (dialog is not None and dialog.operation is not None)):
+            self.statusBar().showMessage('Wait for the current operation to finish before opening a folder.', 6000)
+            return
+        try:
+            folder = folder.expanduser().resolve(strict=True)
+            if not folder.is_dir():
+                raise NotADirectoryError(str(folder))
+            cache = folder_cache(folder)
+            cache.mkdir(parents=True, exist_ok=True)
+        except (OSError, RuntimeError) as error:
+            self.statusBar().showMessage(f'Could not open folder: {error}', 6000)
+            return
+        self.cancel_point_jump()
+        self.reset_view_picks()
+        if self.click_future is not None:
+            self.click_future.cancel()
+        self.click_id = self.click_request = self.click_future = self.details_pending = self.details_request = None
+        self.neighbor_job = None
+        self.prepared_neighbors.clear()
+        nav.stop()
+        nav.phase = None
+        nav.scene = nav.request_scene = None
+        nav.previous = nav.last_lookup = None
+        nav.ignored.clear()
+        for worker in (self.neighbor_loader, self.details_loader):
+            worker.stop()
+        for worker in (self.loader, self.catalog_loader, self.neighbor_loader, self.details_loader,
+                       self.mesh_loader, self.mesh_prepare, nav.worker, nav.catalog, nav.local):
+            worker.cache_dir = cache
+            worker.closing = False
+        self.viewport.clear_scene()
+        self.sidebar.overview.set_tiles(self.viewport.tiles)
+        self.sidebar.show_selection()
+        self.clear_scene_readouts()
+        self.update_mesh_panel()
+        self.tile_directories = (folder,)
+        self.directory = folder
+        if dialog is not None:
+            dialog.directory.setText(str(folder))
+            dialog.paths = []
+            dialog.clear_results()
+            dialog.show_status('')
+        self.open_local_catalog()
 
     def choose_download(self):
         if self.download_dialog is None:
@@ -2092,8 +2253,31 @@ class TerrainWindow(QMainWindow):
         self.load_progress(f'Reading bounds for {len(paths)} tiles…')
         self.catalog_loader.load(paths[0], catalog=paths)
 
+    def open_local_catalog(self):
+        self.opening_local_catalog = True
+        self.loading = True
+        self.open_action.setEnabled(False)
+        self.load_progress('Finding cached point clouds…')
+        self.catalog_loader.load(local_search={
+            'directories': list(map(str, self.tile_directories)),
+            'include_remembered': False,
+        })
+
     def catalog_ready(self, payload):
         entries = list({entry['path']: entry for entry in payload['tiles']}.values())
+        if self.opening_local_catalog:
+            self.opening_local_catalog = False
+            self.pending_catalog = startup_scene(entries)
+            self.startup_crs_skipped = len(entries) - len(self.pending_catalog)
+            if self.pending_catalog:
+                self.begin_open(Path(self.pending_catalog[0]['path']))
+            else:
+                self.loading = False
+                self.open_action.setEnabled(True)
+                self.progress.hide()
+                self.update_tile_status()
+                self.statusBar().showMessage(f'No LAS/LAZ files in {self.tile_directories[0]}. Open or download a point cloud.')
+            return
         if not entries:
             self.load_failed(payload['errors'][0] if payload['errors'] else 'No readable point clouds.')
             return
@@ -2136,9 +2320,7 @@ class TerrainWindow(QMainWindow):
             payload['blocks'] = Blocks(index['offsets'], index['low'], index['high'])
         payload['vertices'] = vertices
         if self.sidebar is not None:
-            total = payload['info']['count']
-            payload['source_rows'] = np.memmap(
-                source_rows_path(vertices), mode='r', dtype=source_row_dtype(total), shape=(total,))
+            map_source_rows(payload)
         return payload
 
     def prepared(self, payload):
@@ -2152,6 +2334,8 @@ class TerrainWindow(QMainWindow):
 
     def load_failed(self, message):
         self.pending_catalog = None
+        self.opening_local_catalog = False
+        self.startup_crs_skipped = 0
         self.loading = False
         self.open_action.setEnabled(True)
         self.progress.hide()
@@ -2167,9 +2351,14 @@ class TerrainWindow(QMainWindow):
             self.georef.close()
         self.georef = TileCoordinates(info, payload['srs'])
         self.scene_crs = crs_signature(payload['srs'])
-        payload['picker'] = PointPicker(payload['vertices'], info, payload['blocks'], np.flatnonzero(counts))
+        payload['picker'] = PointPicker(payload['vertices'], info, payload['blocks'], np.flatnonzero(counts),
+                                        center_scan=self.center_scan)
         catalog, self.pending_catalog = self.pending_catalog or [payload], None
+        self.remember_tile_directories(Path(entry['path']) for entry in catalog)
         self.viewport.set_tiles(catalog)
+        tile = self.viewport.tiles[payload['path']]
+        tile['class_counts'] = counts
+        tile['classified_vertices'] = payload['vertices']
         self.sidebar.overview.set_tiles(self.viewport.tiles)
         if self.neighbor_job is not None:
             self.neighbor_loader.terminate()
@@ -2186,6 +2375,9 @@ class TerrainWindow(QMainWindow):
         self.load_cached_mesh(payload['path'], payload['vertices'])
         self.update_mesh_panel()
         self.update_tile_status()
+        if self.startup_crs_skipped:
+            self.show_toast(f'{self.startup_crs_skipped:,} cached tiles use another CRS. Open them separately.')
+            self.startup_crs_skipped = 0
         self.loading = False
         self.open_action.setEnabled(True)
         self.progress.hide()
@@ -2195,7 +2387,15 @@ class TerrainWindow(QMainWindow):
         self.update_fps()
         self.refresh_view()
 
-    def append_downloaded_tiles(self, entries, errors):
+    def remember_tile_directories(self, paths):
+        directories = {path.parent for path in paths}
+        if directories:
+            try:
+                remember_directories(self.loader.cache_dir, directories)
+            except (OSError, sqlite3.Error) as error:
+                log_download_errors('local tile index', [str(error)])
+
+    def append_local_tiles(self, entries, errors):
         view = self.viewport
         available = [entry for entry in entries if crs_signature(entry['srs']) == self.scene_crs]
         new = [entry for entry in available if entry['path'] not in view.tiles]
@@ -2226,10 +2426,47 @@ class TerrainWindow(QMainWindow):
             paths = (self.jump_waiting[0], *paths)
         for path in paths:
             if view.tile_payload(path) is None and path not in view.failed_tiles:
+                prepared = self.cached_neighbor(path)
+                if prepared is not None:
+                    try:
+                        self.install_neighbor(path, prepared)
+                    except (OSError, KeyError, ValueError):
+                        self.prepared_neighbors.pop(path, None)
+                    else:
+                        continue
                 self.neighbor_job = view.tiles, path
                 self.statusBar().showMessage(f'Loading nearby tile {Path(path).name}…')
                 self.neighbor_loader.load(path)
                 return
+
+    def cached_neighbor(self, path):
+        payload = self.prepared_neighbors.get(path)
+        if payload is None:
+            return None
+        try:
+            if Path(payload['vertices']).is_file() and source_version(Path(path)) == payload['source_version']:
+                loaded = self.unpack_tile(payload.copy())
+                self.prepared_neighbors.move_to_end(path)
+                return loaded
+        except (OSError, KeyError, ValueError):
+            pass
+        del self.prepared_neighbors[path]
+        return None
+
+    def install_neighbor(self, path, payload):
+        view = self.viewport
+        jumping = self.jump_waiting is not None and path == self.jump_waiting[0]
+        if jumping:
+            _, xy = self.jump_waiting
+            picker = PointPicker(payload['vertices'], payload['info'], payload['blocks'], ())
+            self.jump_waiting = None
+            self.start_jump(path, xy, picker)
+        if path in view.wanted_tiles:
+            self.load_cached_mesh(path, payload['vertices'])
+            view.neighbors[path] = payload
+            if path == self.mesh_target() and self.mesh_job is None:
+                self.update_mesh_panel()
+            view.update()
 
     def neighbor_ready(self, payload):
         (scene, path), self.neighbor_job = self.neighbor_job, None
@@ -2237,18 +2474,14 @@ class TerrainWindow(QMainWindow):
         jumping = self.jump_waiting is not None and path == self.jump_waiting[0]
         if scene is view.tiles and path in view.tiles and (path in view.wanted_tiles or jumping):
             try:
+                descriptor = payload.copy()
                 self.unpack_tile(payload)
-                if jumping:
-                    _, xy = self.jump_waiting
-                    self.jump_waiting = None
-                    picker = PointPicker(payload['vertices'], payload['info'], payload['blocks'], ())
-                    self.start_jump(path, xy, picker)
-                if path in view.wanted_tiles:
-                    self.load_cached_mesh(path, payload['vertices'])
-                    view.neighbors[path] = payload
-                    if path == next(iter(view.tiles)) and self.mesh_job is None:
-                        self.update_mesh_panel()
-                    view.update()
+                self.install_neighbor(path, payload)
+                # Keep only the worker's file paths and header metadata on eviction.
+                self.prepared_neighbors[path] = descriptor
+                self.prepared_neighbors.move_to_end(path)
+                if len(self.prepared_neighbors) > 16:
+                    self.prepared_neighbors.popitem(last=False)
             except (OSError, KeyError, ValueError) as error:
                 self.neighbor_failed(path, str(error))
         if scene is view.tiles and path in view.tiles and path not in view.failed_tiles:
@@ -2277,7 +2510,8 @@ class TerrainWindow(QMainWindow):
             aggregate += renderer.class_counts
             if 'picker' not in payload:
                 payload['picker'] = PointPicker(payload['vertices'], payload['info'], payload['blocks'],
-                                                np.flatnonzero(renderer.class_counts))
+                                                np.flatnonzero(renderer.class_counts),
+                                                center_scan=self.center_scan)
         self.sidebar.set_classes(aggregate, reset=False)
         self.refresh_overview()
 
@@ -2388,15 +2622,19 @@ class TerrainWindow(QMainWindow):
         if view.tiles:
             view.change_view()
         else:
-            self.pick_timer.stop()
-            self.fps_timer.stop()
-            self.georef.close()
-            self.georef = None
-            self.sidebar.set_classes(np.zeros(256, dtype=np.int64))
-            for value in self.sidebar.coordinate_values:
-                value.setText('—')
-            self.update_fps()
+            self.clear_scene_readouts()
         view.setFocus()
+
+    def clear_scene_readouts(self):
+        self.pick_timer.stop()
+        self.fps_timer.stop()
+        if self.georef is not None:
+            self.georef.close()
+        self.georef = self.scene_crs = None
+        self.sidebar.set_classes(np.zeros(256, dtype=np.int64))
+        for value in self.sidebar.coordinate_values:
+            value.setText('—')
+        self.update_fps()
 
     def update_tile_status(self):
         tiles = self.viewport.tiles
@@ -2410,15 +2648,20 @@ class TerrainWindow(QMainWindow):
         self.setWindowTitle(title)
         self.statusBar().showMessage(status)
 
+    def mesh_target(self):
+        return next(iter(self.viewport.wanted_tiles), None)
+
     def update_mesh_panel(self):
         view = self.viewport
         job = self.mesh_job
         busy = job is not None
-        tile = next(iter(view.tiles.values()), {})
+        path = self.mesh_target()
+        self.mesh_panel_path = path
+        tile = view.tiles.get(path, {})
         mesh = tile.get('mesh')
         count = mesh[1] if mesh is not None else None
         button = self.sidebar.build_mesh_button
-        enabled = bool(view.tiles) and not busy and count != 0
+        enabled = path is not None and not busy and count != 0
         label = 'Build triangulation'
         status = ''
         if busy:
@@ -2426,13 +2669,19 @@ class TerrainWindow(QMainWindow):
             status = 'Preparing tile…'
         elif count:
             label = 'Show points' if view.show_faces else 'Show faces'
-            status = f'First tile · {count:,} triangles ready' if len(view.tiles) > 1 else f'{count:,} triangles ready'
+            status = f'{count:,} triangles ready'
+            if tile.get('mesh_upload_failed'):
+                status += '\nMesh upload failed. See terminal for details.'
         elif count == 0:
             status = 'No triangles passed the gap filters.'
         elif not view.tiles:
             status = 'Open a point cloud to build a triangulation.'
-        if not busy and view.tiles:
+        elif path is None:
+            status = 'Move closer to a tile or choose one in Tile overview.'
+        if not busy and path is not None:
             mode = 'Faces enabled' if view.show_faces else 'Points enabled'
+            if view.show_faces and count is None:
+                mode += ' · Showing points until this tile has a mesh'
             status = f'{status}\n{mode}' if status else mode
         button.setText(label)
         button.setEnabled(enabled)
@@ -2441,9 +2690,11 @@ class TerrainWindow(QMainWindow):
         else:
             button.unsetCursor()
         self.sidebar.show_mesh_status(status)
-        self.sidebar.mesh_tile.setVisible(busy)
-        if busy:
-            self.sidebar.mesh_tile.set_full_text(Path(job[1]).name)
+        display_path = job[1] if busy else path
+        show_name = busy or (path is not None and len(view.tiles) > 1)
+        self.sidebar.mesh_tile.setVisible(show_name)
+        if show_name:
+            self.sidebar.mesh_tile.set_full_text(Path(display_path).name)
         self.sidebar.mesh_cores.setEnabled(not busy)
         self.sidebar.mesh_progress.setVisible(busy)
         if busy:
@@ -2460,8 +2711,8 @@ class TerrainWindow(QMainWindow):
 
     def build_triangulation(self):
         view = self.viewport
-        if view.tiles:
-            path = next(iter(view.tiles))
+        path = self.mesh_target()
+        if path is not None:
             if view.tiles[path].get('mesh') is not None:
                 self.toggle_faces()
             else:
@@ -2520,7 +2771,10 @@ class TerrainWindow(QMainWindow):
 
     def mesh_upload_failed(self, path, message):
         name = Path(path).name
-        self.statusBar().showMessage(f'{name}: {message}', 5000)
+        print(f'Terrain mesh upload ({name}): {message}', file=sys.stderr, flush=True)
+        if self.mesh_job is None and path == self.mesh_target():
+            self.update_mesh_panel()
+        self.statusBar().showMessage('Mesh upload failed. See terminal for details.', 5000)
         self.show_toast(f'Could not display the triangulation for {name}.')
 
     def toggle_faces(self):
@@ -2534,6 +2788,8 @@ class TerrainWindow(QMainWindow):
             return
         view = self.viewport
         view.update_neighborhood()
+        if self.mesh_job is None and self.mesh_panel_path != self.mesh_target():
+            self.update_mesh_panel()
         self.refresh_overview()
         self.load_next_neighbor()
         self.show_coordinates()
@@ -2773,8 +3029,6 @@ class TerrainWindow(QMainWindow):
 
 def run_qt(args):
     content = read_settings(SETTINGS_PATH)
-    if args.tile is None:
-        args.tile = default_tile(content, SETTINGS_PATH)
     keys = ViewerSettings(SETTINGS_PATH, content)
     format = QSurfaceFormat()
     format.setRenderableType(QSurfaceFormat.RenderableType.OpenGL)

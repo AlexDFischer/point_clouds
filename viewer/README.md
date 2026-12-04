@@ -15,15 +15,30 @@ pixi install --locked --manifest-path viewer/pixi.toml
 ./viewer/run-native.sh
 ```
 
-Edit `default_point_cloud` in [settings.yaml](settings.yaml) to select a
-startup file. Relative paths are relative to the settings file. You can
-also pass a single file explicitly.
+Terrain catalogs LAS/LAZ files in the startup folder, `downloads/` by
+default. Set `default_folder` in [settings.yaml](settings.yaml) to change it.
+Relative paths are resolved from the repository root. It opens the largest group sharing a coordinate
+reference system and reports how many other tiles were found. Tiles
+outside that group can be opened separately. Terrain reads the catalog's
+headers on startup and loads full-resolution points as needed near the
+camera. You can also pass a single file explicitly.
 
 ```sh
 ./viewer/run-native.sh /path/to/tile.laz
 ```
 
-If the configured default is missing, select a local tile from the window.
+Use **File → Open folder** to switch projects for the current session.
+Terrain opens the selected folder’s catalog, saves downloads in that folder,
+and stores its generated files in `.cache/full-resolution/` inside it.
+Use `--tile-dir` to choose one or more source folders at startup. The first
+folder holds downloads and caches by default. Use `--cache-dir` to choose
+a different cache location at startup.
+
+```sh
+./viewer/run-native.sh --tile-dir /path/to/project/tiles --cache-dir /path/to/project/cache
+```
+
+If the catalog is empty, select or download a local tile from the window.
 **File → Open** or **Ctrl+O** accepts multiple files at once. Each open
 replaces the current set. Tiles opened together must share their horizontal
 and vertical coordinate reference systems. The first tile sets the initial
@@ -37,7 +52,7 @@ view and the reference width for the multi-tile drawing limits.
    viewing a georeferenced tile. **Search distance** is the distance from
    the center to each side of the search area. The default is 1 km.
 3. Click **Search**, check the LAS or LAZ files you want, and click
-   **Download checked tiles**. Files go to `point_clouds/` by default.
+   **Download checked tiles**. Files go to the open folder by default.
    **Browse** changes the destination.
 4. Click **Open downloaded tiles** to open the completed files as a new scene.
    Opening together requires compatible coordinate reference systems.
@@ -49,7 +64,16 @@ For a broad search, reduce the search distance if Terrain reports that
 the result list is incomplete. The free method uses the [USGS TNMAccess API](https://www.usgs.gov/faqs/there-api-accessing-national-map-data).
 
 When you move the camera horizontally beyond all open tile bounds,
-Terrain checks for a tile covering its new position. The **Download tile?**
+Terrain first looks for a local LAS or LAZ tile covering its new position.
+It searches the open folder and directories of explicitly opened tiles.
+A compatible local file joins the scene
+without a prompt or network request. Terrain reads headers in the background
+and reuses their bounds until the source files change.
+The index lives at `.cache/full-resolution/local-tiles.sqlite3` inside the open folder.
+Use a different `--cache-dir` to keep a separate index.
+
+If there is no matching local file, Terrain checks the selected download
+method. The **Download tile?**
 dialog lists the filenames, source, and sizes when available. When
 multiple tiles cover the position, all start checked. Uncheck any you want
 to skip. Press **Enter** for **Yes** or **Esc** for **No**. Terrain adds compatible downloads to
@@ -139,8 +163,7 @@ POINT_CLOUD_PDAL_PYTHON=/path/to/pdal/bin/python \
 The desktop interpreter needs NumPy, PyYAML, PyQt6 or PySide6, and
 compatible Qt and OpenGL libraries. It also uses SciPy for triangulation
 and PROJ for coordinate conversion. The data interpreter needs NumPy and
-PDAL. Install PyYAML there too if you use the default file with a headless
-command. In a split setup, the launcher runs `--prepare-only` and
+PDAL. In a split setup, the launcher runs `--prepare-only` and
 `--offscreen` with the data interpreter. Offscreen benchmarks also need
 SDL2 and OpenGL. The launcher's fallback search includes
 `viewer/.cache/pdal-env/` and the local `.venv/`.
@@ -234,17 +257,33 @@ Edit [settings.yaml](settings.yaml) and restart Terrain to apply changes.
 - `selection_radius_px` sets the maximum screen distance for a click
   selection. `navigation_center_radius_px` sets the radius for choosing a
   center return by camera distance. Both default to 10 pixels.
+- `center_pick_backend` defaults to `auto`. On Linux, Terrain uses a cached
+  compiled center picker or tries to build it with the system C compiler
+  (or `CC`) when needed. It stores the library in `viewer/.cache/` and uses
+  Python/NumPy if the library is unavailable. Set `center_pick_backend: python`
+  to use the original picker and skip compilation. To build it manually or
+  see compiler diagnostics, run `./viewer/build-point-scan.sh`. Cursor and
+  click picking continue to use Python/NumPy.
 - `class_colors` accepts quoted `"#RRGGBB"` colors for LAS class codes
   0–255. Omitted codes use fallback colors.
 
 ## Build terrain meshes
 
-Use **Build triangulation** in the sidebar for the first tile, or from
-the tile's right-click menu in **Tile overview**. The tile can be outside
+Use **Build triangulation** in the sidebar for the nearest tile. The
+panel names the target when multiple tiles are open. You can also build
+from a tile's right-click menu in **Tile overview**, even outside
 the main view. The sidebar shows progress for one build at a time.
 **Number of cores** controls CPU workers for the next build and defaults
 to four or the available logical core count, whichever is smaller.
 Changing worker count preserves cache reuse.
+
+Terrain uses an optional C kernel for the steep-face frontier, which
+accepts candidate triangles in priority order and tracks edge usage.
+The first build that needs the kernel can compile it with the system C
+compiler. Terrain uses the Python frontier if the kernel is unavailable.
+Run `./viewer/build-kernel.sh steep_faces` to compile it manually.
+The triangulation worker accepts `--frontier-backend python` for
+comparison on an uncached build. Both backends use the same mesh cache.
 
 **Ctrl+F** switches the entire scene between points and faces at the same
 camera pose. With faces enabled, tiles with a ready mesh draw faces and the
@@ -276,9 +315,10 @@ tile and its triangulation settings.
 
 ## Files, caches, and disk space
 
-Most users keep originals in `point_clouds/`. Terrain stores derived files
-under `.cache/full-resolution/` at the repository root by default.
-Use `--cache-dir /path/to/cache` to change that location.
+The open folder holds the LAS/LAZ originals. Terrain stores derived files
+under `.cache/full-resolution/` inside it, so the default path is
+`downloads/.cache/full-resolution/`. Use `--cache-dir /path/to/cache`
+to override that location at startup.
 
 | Cache file | Contents |
 | --- | --- |
@@ -303,6 +343,7 @@ when needed. Keep the source files and any local labels you care about.
 pixi run --locked --manifest-path viewer/pixi.toml test-viewer
 ```
 
+`--prepare-only` and the benchmark modes take a LAS/LAZ file path.
 `--prepare-only` builds or verifies the source and spatial caches without
 opening a window. The standard benchmark opens a Qt window, verifies the
 first draw, and times full-resolution orbit draws at fitted and close-up
@@ -311,6 +352,21 @@ upload times, frame timings, and peak process memory. Timing includes GPU
 synchronization and excludes window presentation. Peak process memory
 measures RSS. Use the live sidebar FPS readout to assess presented frames.
 An offscreen benchmark uses SDL2, and `llvmpipe` identifies software rendering.
+
+The multi-tile benchmark measures catalog selection and overview repaint
+with 4, 76, and 512 tile outlines. It generates temporary LAS/LAZ fixtures,
+measures one and four resident tiles, and checks that point buffers and
+the initial tile's memory mappings are released when the camera leaves.
+It also times the first approach and the warm revisit to the same corner.
+
+```sh
+pixi run --locked --manifest-path viewer/pixi.toml python -m viewer.benchmark_multitile --frames 35 --points-per-tile 300000
+```
+
+Use `--catalog-only` to skip OpenGL and tile generation. The full run uses
+an SDL2 offscreen context and measures no window presentation. The reported
+point-buffer size is calculated from vertex counts. Process RSS includes
+the benchmark and any software rendering allocations.
 
 The test command runs the viewer's unit tests. To run the full suite
 manually, use an environment with PDAL, NumPy, PyYAML, and SciPy and run

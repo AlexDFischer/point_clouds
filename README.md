@@ -10,9 +10,9 @@ are future work.
 
 ## Get started
 
-1. Put your `.las` or `.laz` files in `point_clouds/`, or keep them
-   anywhere you can select them from the file dialog. The local point clouds
-   are separate from the repository checkout.
+1. Put your `.las` or `.laz` files in `downloads/`, or keep them
+   anywhere you can select them from the file dialog. Git ignores the
+   default downloads folder.
 2. Install Pixi. It creates an independent environment for Terrain on Linux.
    See the [Pixi installation page](https://pixi.prefix.dev/latest/installation/).
 3. Run from the repository root.
@@ -22,11 +22,11 @@ are future work.
    ./viewer/run-native.sh
    ```
 
-Terrain tries the startup file in [viewer/settings.yaml](viewer/settings.yaml).
-On a fresh checkout, pass your own file path to `./viewer/run-native.sh`,
-change `default_point_cloud`, or use **File → Open** when the window
-appears. **Ctrl+O** can select multiple compatible tiles. Use **File →
-Download point clouds** to search by location and download USGS tiles.
+Terrain opens the local tile catalog at startup. On a fresh checkout
+with an empty catalog, use **File → Open** or pass a LAS/LAZ file path to
+`./viewer/run-native.sh`. **Ctrl+O** can select multiple compatible tiles.
+Use **File → Open folder** to switch the active download and cache folder,
+and **File → Download point clouds** to search for USGS tiles.
 Use **File → Download options** to choose the free or AWS Requester Pays method.
 For controls,
 manual environment setup, triangulation, caches, and performance tests,
@@ -37,8 +37,8 @@ see the [Terrain viewer guide](viewer/README.md).
 | Location | What it contains |
 | --- | --- |
 | [viewer/](viewer/) | Terrain, its [settings](viewer/settings.yaml), locked environment, and viewer tests. |
-| `point_clouds/` | Local source LAS/LAZ files. Files here are ignored by Git. |
-| `.cache/full-resolution/` | Terrain's rebuildable point, spatial index, and mesh caches. Use `--cache-dir` to put them on another disk. |
+| `downloads/` | Default Terrain project folder for local and downloaded LAS/LAZ files. Ignored by Git. |
+| `downloads/.cache/full-resolution/` | Terrain's rebuildable point, spatial index, and mesh caches. Use `--cache-dir` to put them on another disk. |
 | `viewer/.pixi/` | The local environment that Pixi installs. Its manifest and lockfile are tracked. |
 | [aws_lidar.py](aws_lidar.py) | The USGS Requester Pays backend, also usable from Python. |
 | [AGENTS.md](AGENTS.md) | Project goals, code map, and implementation details for contributors and coding agents. |
@@ -62,8 +62,8 @@ from pathlib import Path
 from aws_lidar import LidarS3
 from viewer.aws_credentials import config_directory
 
-Path("point_clouds").mkdir(exist_ok=True)
-lidar = LidarS3("point_clouds", config_directory())
+Path("downloads").mkdir(exist_ok=True)
+lidar = LidarS3("downloads", config_directory())
 print(lidar.status()["usage"])
 ```
 
@@ -77,7 +77,7 @@ lidar.connect(resolve_credentials().values)
 ```
 
 - Create a `LidarS3(data_dir, state_dir)` instance with an existing directory
-  for downloads, such as `point_clouds/`. The helper creates
+  for downloads, such as `downloads/`. The helper creates
   `state_dir/aws-usage.sqlite3` and stores usage, settings, and completed
   download metadata there. Reuse the same state directory to retain your
   usage history and limits.
