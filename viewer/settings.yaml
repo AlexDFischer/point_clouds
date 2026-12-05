@@ -34,6 +34,7 @@ keys:
   ground_only: "Shift+G"
   cycle_point_size: "P"
   open_file: "Ctrl+O"
+  open_folder: "Ctrl+Shift+O"
   copy_coordinate: "Ctrl+C"
   jump_to_point: "Ctrl+K"
   toggle_orbit: "Ctrl+R"

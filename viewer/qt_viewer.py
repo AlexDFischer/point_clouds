@@ -78,7 +78,8 @@ class ViewerSettings:
     ACTIONS = MOVEMENT + ('fit_view', 'top_view', 'cycle_colors', 'ground_only',
                           'cycle_point_size', 'open_file', 'close')
     DEFAULT_SHORTCUTS = {
-        'copy_coordinate': 'Ctrl+C', 'jump_to_point': 'Ctrl+K', 'toggle_orbit': 'Ctrl+R', 'toggle_faces': 'Ctrl+F',
+        'open_folder': 'Ctrl+Shift+O', 'copy_coordinate': 'Ctrl+C',
+        'jump_to_point': 'Ctrl+K', 'toggle_orbit': 'Ctrl+R', 'toggle_faces': 'Ctrl+F',
     }
     MODIFIER_KEYS = {
         Qt.Key.Key_Shift: Qt.KeyboardModifier.ShiftModifier,
@@ -844,7 +845,10 @@ class NavigationDownloads:
             'distance_km': distance_km,
         }
         self.request_scene = self.window.viewport.tiles
-        self.local_lookup(xy + self.window.georef.origin[:2], 'Checking for a local tile…')
+        if xy is None:
+            self.remote_lookup_coords(lon, lat, 'Looking for a tile at the target location…')
+        else:
+            self.local_lookup(xy + self.window.georef.origin[:2], 'Checking for a local tile…')
 
     def local_lookup(self, world_xy, status):
         directories = set(map(str, self.window.tile_directories))
@@ -925,7 +929,9 @@ class NavigationDownloads:
 
     def current_scene(self):
         tiles = self.window.viewport.tiles
-        return bool(tiles) and tiles is self.request_scene and not self.window.loading
+        if self.window.loading or tiles is not self.request_scene:
+            return False
+        return bool(tiles) or self.jump_target is not None or self.pending_jump is not None
 
     def received(self, payload):
         if 'paths' in payload:
@@ -975,7 +981,9 @@ class NavigationDownloads:
                 return
             self.phase = 'prompt'
             noun = 'tile' if len(tiles) == 1 else 'tiles'
-            if target['distance_km'] is None:
+            if not self.request_scene:
+                message = f"No point cloud is open. Download {noun} covering {target['label']}?"
+            elif target['distance_km'] is None:
                 message = f"{target['label']} is outside the currently downloaded tiles. Download {noun}?"
             else:
                 distance_text = format_distance_km(target['distance_km'])
@@ -1085,13 +1093,20 @@ class NavigationDownloads:
     def catalog_ready(self, payload):
         log_download_errors('checking downloaded tiles', payload['errors'])
         self.phase = None
+        valid = self.current_scene()
         target = self.jump_target
         self.jump_target = None
-        if self.current_scene():
-            self.ignored.update(self.completed[entry['path']] for entry in payload['tiles'])
-            self.window.append_local_tiles(payload['tiles'], self.download_errors + payload['errors'])
+        if not valid:
+            return
+        self.ignored.update(self.completed[entry['path']] for entry in payload['tiles'])
+        errors = self.download_errors + payload['errors']
+        if self.request_scene:
+            self.window.append_local_tiles(payload['tiles'], errors)
             if target is not None:
                 self.window.jump_to_xy(target['xy'])
+        else:
+            lonlat = (target['lon'], target['lat']) if target is not None else None
+            self.window.open_downloaded_tiles(payload['tiles'], errors, jump_lonlat=lonlat)
 
     def show_progress(self, message):
         if self.current_scene():
@@ -1480,6 +1495,7 @@ class Sidebar(QScrollArea):
             (keys.label('cycle_colors', 'ground_only'), 'Color / ground only'),
             (keys.label('cycle_point_size'), 'Cycle point diameter presets'),
             (keys.label('open_file'), 'Open point cloud'),
+            (keys.label('open_folder'), 'Open folder'),
             (keys.label('close'), 'Close'),
         ]:
             key_label, action_label = QLabel(key), QLabel(action)
@@ -2143,7 +2159,7 @@ class TerrainWindow(QMainWindow):
         self.georef = self.future = self.request = self.picked = None
         self.hover_kind = None
         self.center_future = self.center_request = None
-        self.jump_future = self.jump_waiting = None
+        self.jump_future = self.jump_waiting = self.pending_jump_lonlat = None
         self.click_id = self.click_request = self.click_future = None
         self.details_pending = self.details_request = None
         self.pick_worker = None
@@ -2172,6 +2188,9 @@ class TerrainWindow(QMainWindow):
         self.open_action = QAction('&Open…', self)
         self.open_action.setShortcut(keys.shortcuts['open_file'])
         self.open_action.triggered.connect(self.choose_file)
+        self.open_folder_action = QAction('Open &folder…', self)
+        self.open_folder_action.setShortcut(keys.shortcuts['open_folder'])
+        self.open_folder_action.triggered.connect(self.choose_folder)
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.setMaximumWidth(120)
@@ -2186,7 +2205,7 @@ class TerrainWindow(QMainWindow):
             self.navigation_downloads = NavigationDownloads(self, cache_dir)
             file_menu = self.menuBar().addMenu('&File')
             file_menu.addAction(self.open_action)
-            file_menu.addAction('Open &folder…', self.choose_folder)
+            file_menu.addAction(self.open_folder_action)
             file_menu.addAction('&Download point clouds…', self.choose_download)
             file_menu.addAction('Download options…', self.choose_download_options)
             close_action = QAction(self)
@@ -2402,12 +2421,14 @@ class TerrainWindow(QMainWindow):
         if len(paths) == 1:
             self.open_file(paths[0])
             return
+        self.pending_jump_lonlat = None
         self.loading = True
         self.open_action.setEnabled(False)
         self.load_progress(f'Reading bounds for {len(paths)} tiles…')
         self.catalog_loader.load(paths[0], catalog=paths)
 
     def open_local_catalog(self):
+        self.pending_jump_lonlat = None
         self.opening_local_catalog = True
         self.loading = True
         self.open_action.setEnabled(False)
@@ -2454,6 +2475,7 @@ class TerrainWindow(QMainWindow):
             self.load_failed(str(error))
             return
         self.pending_catalog = None
+        self.pending_jump_lonlat = None
         self.begin_open(path)
 
     def begin_open(self, path):
@@ -2488,6 +2510,7 @@ class TerrainWindow(QMainWindow):
 
     def load_failed(self, message):
         self.pending_catalog = None
+        self.pending_jump_lonlat = None
         self.opening_local_catalog = False
         self.startup_crs_skipped = 0
         self.loading = False
@@ -2500,6 +2523,7 @@ class TerrainWindow(QMainWindow):
             QApplication.instance().exit(1)
 
     def show_tile(self, payload, counts):
+        jump_lonlat, self.pending_jump_lonlat = self.pending_jump_lonlat, None
         info = payload['info']
         if self.georef is not None:
             self.georef.close()
@@ -2540,6 +2564,27 @@ class TerrainWindow(QMainWindow):
         self.fps_timer.start()
         self.update_fps()
         self.refresh_view()
+        if jump_lonlat is not None and self.georef.transform is not None:
+            xy = self.georef.local_xy(*jump_lonlat)
+            if xy is not None:
+                self.jump_to_xy(xy)
+
+    def open_downloaded_tiles(self, entries, errors, jump_lonlat=None):
+        entries = list({entry['path']: entry for entry in entries}.values())
+        if not entries:
+            message = errors[0] if errors else 'Downloaded tiles could not be opened.'
+            self.statusBar().showMessage(f'{message} See terminal for details.', 7000)
+            self.show_toast('Downloaded tiles could not be opened.')
+            return
+        anchor = entries[0]
+        signature = crs_signature(anchor['srs'])
+        compatible = [entry for entry in entries if crs_signature(entry['srs']) == signature]
+        self.pending_catalog = compatible
+        self.pending_jump_lonlat = jump_lonlat
+        skipped = len(entries) - len(compatible)
+        if skipped or errors:
+            self.show_toast(f'Skipped {skipped} with a different CRS and {len(errors)} unreadable tiles.')
+        self.begin_open(Path(anchor['path']))
 
     def remember_tile_directories(self, paths):
         directories = {path.parent for path in paths}
@@ -2963,12 +3008,13 @@ class TerrainWindow(QMainWindow):
         self.sidebar.show_coordinates(rows)
 
     def cancel_point_jump(self):
-        self.jump_waiting = None
+        self.jump_waiting = self.pending_jump_lonlat = None
         if self.jump_future is not None:
             self.jump_future.cancel()
             self.jump_future = None
         if self.navigation_downloads is not None:
-            self.navigation_downloads.jump_target = None
+            if self.navigation_downloads.phase not in ('download', 'catalog', 'prompt'):
+                self.navigation_downloads.jump_target = None
             self.navigation_downloads.pending_jump = None
 
     def reset_view_picks(self):
@@ -2986,7 +3032,13 @@ class TerrainWindow(QMainWindow):
             self.show_toast(str(error))
             return
         if self.georef is None:
-            self.show_toast('Open a point cloud before jumping.')
+            if self.navigation_downloads is None:
+                self.show_toast('Open a point cloud before jumping.')
+                return
+            if self.loading:
+                self.show_toast('Wait for the current tile to finish loading.')
+                return
+            self.navigation_downloads.lookup_jump(text.strip(), lon, lat, None, None)
             return
         if self.georef.transform is None:
             self.show_toast(self.georef.error or 'Tile has no usable horizontal CRS.')

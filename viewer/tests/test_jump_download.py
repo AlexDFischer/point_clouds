@@ -12,7 +12,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from viewer.downloads import FREE_PROVIDER, PAID_PROVIDER, PROVIDERS
 from viewer.qt_viewer import (
     NavigationDownloads, QApplication, QDialog, QLabel, QTableWidget, QWidget,
-    format_distance_km, haversine_km, jump_distance_km, nearest_tile_xy,
+    TerrainWindow, format_distance_km, haversine_km, jump_distance_km, nearest_tile_xy,
 )
 
 
@@ -54,6 +54,7 @@ class _FakeWindow(QWidget):
         self.download_provider = FREE_PROVIDER
         self.tile_directories = [directory]
         self.appended = []
+        self.opened = []
         self.jumped_to = []
         self.toasts = []
         self.status_updates = 0
@@ -64,6 +65,9 @@ class _FakeWindow(QWidget):
 
     def append_local_tiles(self, entries, errors):
         self.appended.append((entries, errors))
+
+    def open_downloaded_tiles(self, entries, errors, jump_lonlat=None):
+        self.opened.append((entries, errors, jump_lonlat))
 
     def jump_to_xy(self, xy):
         self.jumped_to.append(xy.copy())
@@ -233,6 +237,130 @@ class JumpDownloadTests(unittest.TestCase):
         self.assertIsNone(self.nav.pending_jump)
         self.assertIsNotNone(self.nav.jump_target)
         self.assertEqual(self.nav.phase, 'local')
+
+    def test_jump_with_no_tiles_open_prompts_downloads_and_opens_for_target(self):
+        self.window.viewport.tiles = {}
+        self.window.georef = None
+        self.window.scene_crs = None
+        lon, lat = -104.6850, 32.0822
+
+        with patch.object(self.nav.local, 'load') as local_load, \
+                patch.object(self.nav, 'run') as remote_run:
+            self.nav.lookup_jump('32.0822, -104.6850', lon, lat, None, None)
+            local_load.assert_not_called()
+            self.assertEqual(self.nav.phase, 'search')
+            remote_run.assert_called_once()
+            self.assertEqual(remote_run.call_args[0][0], 'search')
+
+        tile = {
+            'name': 'first_tile.laz',
+            'title': 'First Tile',
+            'locator': 'https://example.com/first_tile.laz',
+            'size': 9_876_543,
+            'bounds': (lon - 0.01, lat - 0.01, lon + 0.01, lat + 0.01),
+        }
+        captured = {}
+
+        def fake_exec(dialog):
+            captured['labels'] = [w.text() for w in dialog.findChildren(QLabel)]
+            table = dialog.findChild(QTableWidget)
+            captured['tile_name'] = table.item(0, 0).text()
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(QDialog, 'exec', fake_exec), \
+                patch.object(self.nav, 'run') as download_run:
+            self.nav.received({'tiles': [tile]})
+            download_run.assert_called_once_with('download', str(self.directory), json.dumps(tile))
+
+        self.assertIn(
+            'No point cloud is open. Download tile covering 32.0822, -104.6850?',
+            captured['labels'],
+        )
+        self.assertEqual(captured['tile_name'], 'first_tile.laz')
+        self.assertEqual(self.nav.phase, 'download')
+
+        downloaded_path = str(self.directory / 'first_tile.laz')
+        with patch.object(self.nav.catalog, 'load') as catalog_load:
+            self.nav.received({
+                'paths': [downloaded_path],
+                'completed': {downloaded_path: tile['locator']},
+                'errors': [],
+            })
+            catalog_load.assert_called_once()
+
+        entry = {'path': downloaded_path, 'srs': {'horizontal': 'EPSG:32613', 'vertical': ''}}
+        self.nav.catalog_ready({'tiles': [entry], 'errors': []})
+        self.assertIsNone(self.nav.phase)
+        self.assertIsNone(self.nav.jump_target)
+        self.assertEqual(self.window.appended, [])
+        self.assertEqual(self.window.opened, [([entry], [], (lon, lat))])
+
+    def test_jump_with_no_tiles_open_handles_no_covering_tile_and_rejection(self):
+        self.window.viewport.tiles = {}
+        self.window.georef = None
+        self.window.scene_crs = None
+        lon, lat = -104.6850, 32.0822
+
+        with patch.object(self.nav, 'run'):
+            self.nav.lookup_jump('32.0822, -104.6850', lon, lat, None, None)
+        self.nav.received({'tiles': []})
+        self.assertIsNone(self.nav.phase)
+        self.assertIsNone(self.nav.jump_target)
+        self.assertEqual(self.window.toasts[-1], 'No downloadable tile covers this location.')
+
+        with patch.object(self.nav, 'run'):
+            self.nav.lookup_jump('32.0822, -104.6850', lon, lat, None, None)
+        tile = {
+            'name': 'first_tile.laz',
+            'title': 'First Tile',
+            'locator': 'https://example.com/first_tile.laz',
+            'size': 1_000_000,
+            'bounds': (lon - 0.01, lat - 0.01, lon + 0.01, lat + 0.01),
+        }
+        with patch.object(QDialog, 'exec', return_value=QDialog.DialogCode.Rejected):
+            self.nav.received({'tiles': [tile]})
+        self.assertIsNone(self.nav.phase)
+        self.assertIsNone(self.nav.jump_target)
+        self.assertGreaterEqual(self.window.status_updates, 1)
+
+    def test_jump_to_point_without_open_tile_starts_download_lookup(self):
+        dummy = _FakeWindow(self.directory, {})
+        dummy.georef = None
+        dummy.scene_crs = None
+        dummy.navigation_downloads = self.nav
+        dummy.jump_waiting = dummy.pending_jump_lonlat = dummy.jump_future = None
+        dummy.cancel_point_jump = lambda: TerrainWindow.cancel_point_jump(dummy)
+
+        with patch.object(self.nav, 'lookup_jump') as lookup_jump:
+            TerrainWindow.jump_to_point(dummy, '32.0822, -104.6850')
+            lookup_jump.assert_called_once_with('32.0822, -104.6850', -104.6850, 32.0822, None, None)
+
+        dummy.loading = True
+        with patch.object(self.nav, 'lookup_jump') as lookup_jump:
+            TerrainWindow.jump_to_point(dummy, '32.0822, -104.6850')
+            lookup_jump.assert_not_called()
+        self.assertEqual(dummy.toasts[-1], 'Wait for the current tile to finish loading.')
+
+    def test_open_downloaded_tiles_sets_pending_jump_and_opens_anchor(self):
+        dummy = _FakeWindow(self.directory, {})
+        dummy.pending_catalog = None
+        dummy.pending_jump_lonlat = None
+        opened_anchors = []
+        dummy.begin_open = opened_anchors.append
+        path_a = str(self.directory / 'a.laz')
+        path_b = str(self.directory / 'b.laz')
+        entries = [
+            {'path': path_a, 'srs': {'horizontal': 'EPSG:32613', 'vertical': ''}},
+            {'path': path_b, 'srs': {'horizontal': 'EPSG:32613', 'vertical': ''}},
+        ]
+
+        TerrainWindow.open_downloaded_tiles(dummy, entries, [], jump_lonlat=(-104.6850, 32.0822))
+        self.assertEqual(dummy.pending_catalog, entries)
+        self.assertEqual(dummy.pending_jump_lonlat, (-104.6850, 32.0822))
+        self.assertEqual(opened_anchors, [Path(path_a)])
+
+        TerrainWindow.open_downloaded_tiles(dummy, [], ['bad file'], jump_lonlat=(-104.6850, 32.0822))
+        self.assertEqual(dummy.toasts[-1], 'Downloaded tiles could not be opened.')
 
 
 if __name__ == '__main__':
