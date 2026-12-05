@@ -732,6 +732,46 @@ class DownloadDialog(QDialog):
             self.hide()
 
 
+def nearest_tile_xy(tiles, xy):
+    """Return the closest XY point to `xy` on any loaded tile's bounds."""
+    best = None
+    best_distance = np.inf
+    for tile in tiles.values():
+        center = tile['shift'][:2]
+        half = tile['extents'][:2] / 2
+        clamped = np.clip(xy, center - half, center + half)
+        delta = xy - clamped
+        distance = float(delta @ delta)
+        if distance < best_distance:
+            best_distance = distance
+            best = clamped
+    return best
+
+
+def haversine_km(lon1, lat1, lon2, lat2):
+    """Return great-circle distance in kilometers between two WGS 84 points."""
+    lon1, lat1, lon2, lat2 = map(math.radians, (lon1, lat1, lon2, lat2))
+    dlon = lon2 - lon1
+    dlat = lat2 - lat1
+    a = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
+    return 2 * 6371.0088 * math.asin(min(1.0, math.sqrt(a)))
+
+
+def jump_distance_km(tiles, georef, lon, lat, xy):
+    """Return distance in km from the nearest loaded tile edge to (lon, lat)."""
+    nearest = nearest_tile_xy(tiles, xy)
+    if nearest is None:
+        return None
+    origin = georef.lonlat(nearest)
+    if origin is None:
+        return None
+    return haversine_km(origin[0], origin[1], lon, lat)
+
+
+def format_distance_km(distance_km):
+    return f'{distance_km:.2f} km' if distance_km < 1 else f'{distance_km:,.1f} km'
+
+
 class NavigationDownloads:
     def __init__(self, window, cache_dir):
         self.window = window
@@ -751,6 +791,7 @@ class NavigationDownloads:
         self.previous = self.last_lookup = None
         self.ignored = set()
         self.phase = None
+        self.jump_target = self.pending_jump = None
 
     def uncovered_position(self):
         view = self.window.viewport
@@ -765,6 +806,7 @@ class NavigationDownloads:
             self.scene = view.tiles
             self.previous, self.last_lookup = xy, None
             self.ignored.clear()
+            self.jump_target = self.pending_jump = None
             self.timer.stop()
             return
         moved = np.any(xy != self.previous)
@@ -783,13 +825,35 @@ class NavigationDownloads:
         self.last_lookup = eye[:2].copy()
         self.local_position = self.last_lookup
         self.request_scene = self.window.viewport.tiles
+        self.local_lookup(eye[:2] + self.window.georef.origin[:2], 'Checking for a local tile…')
+
+    def lookup_jump(self, label, lon, lat, xy, distance_km):
+        self.timer.stop()
+        if self.phase in ('download', 'catalog', 'prompt'):
+            self.window.show_toast('A tile download is already in progress.')
+            return
+        if self.phase is not None:
+            self.pending_jump = (label, lon, lat, xy, distance_km)
+            self.window.statusBar().showMessage('Looking for a tile at the target location…')
+            return
+        self.jump_target = {
+            'label': label,
+            'lon': lon,
+            'lat': lat,
+            'xy': xy,
+            'distance_km': distance_km,
+        }
+        self.request_scene = self.window.viewport.tiles
+        self.local_lookup(xy + self.window.georef.origin[:2], 'Checking for a local tile…')
+
+    def local_lookup(self, world_xy, status):
         directories = set(map(str, self.window.tile_directories))
         directories.update(str(Path(path).parent) for path in self.request_scene)
         self.phase = 'local'
-        self.window.statusBar().showMessage('Checking for a local tile…')
+        self.window.statusBar().showMessage(status)
         self.local.load(local_search={
             'directories': sorted(directories),
-            'xy': (eye[:2] + self.window.georef.origin[:2]).tolist(),
+            'xy': world_xy.tolist(),
             'crs': self.window.scene_crs,
             'include_remembered': False,
         })
@@ -797,6 +861,29 @@ class NavigationDownloads:
     def local_ready(self, payload):
         self.phase = None
         if not self.current_scene():
+            self.jump_target = self.pending_jump = None
+            return
+        if self.pending_jump is not None:
+            pending = self.pending_jump
+            self.pending_jump = None
+            self.lookup_jump(*pending)
+            return
+        if self.jump_target is not None:
+            target = self.jump_target
+            world_xy = target['xy'] + self.window.georef.origin[:2]
+            matches = [
+                entry for entry in payload['tiles']
+                if entry['path'] not in self.request_scene
+                and entry['info']['bounds'][0] <= world_xy[0] <= entry['info']['bounds'][3]
+                and entry['info']['bounds'][1] <= world_xy[1] <= entry['info']['bounds'][4]
+            ]
+            if matches:
+                self.jump_target = None
+                self.window.append_local_tiles(matches, [])
+                self.window.jump_to_xy(target['xy'])
+            else:
+                self.remote_lookup_coords(
+                    target['lon'], target['lat'], 'Looking for a tile at the target location…')
             return
         eye = self.uncovered_position()
         if eye is None:
@@ -824,10 +911,13 @@ class NavigationDownloads:
         if lonlat is None:
             self.window.update_tile_status()
             return
-        self.query = search_bounds(*lonlat, .005)
+        self.remote_lookup_coords(*lonlat, 'Looking for a tile at the camera location…')
+
+    def remote_lookup_coords(self, lon, lat, status):
+        self.query = search_bounds(lon, lat, .005)
         self.provider = self.window.download_provider
         self.phase = 'search'
-        self.window.statusBar().showMessage('Looking for a tile at the camera location…')
+        self.window.statusBar().showMessage(status)
         self.run('search', json.dumps(self.query))
 
     def run(self, operation, *args):
@@ -843,12 +933,20 @@ class NavigationDownloads:
             self.window.remember_tile_directories(map(Path, payload['paths']))
         if not self.current_scene():
             self.phase = None
+            self.jump_target = self.pending_jump = None
+            return
+        if self.phase == 'search' and self.pending_jump is not None:
+            self.phase = None
+            pending = self.pending_jump
+            self.pending_jump = None
+            self.lookup_jump(*pending)
             return
         if self.phase == 'search':
             if self.provider == self.window.download_provider:
                 self.offer(payload['tiles'])
             else:
                 self.phase = None
+                self.jump_target = None
         elif payload['paths']:
             self.phase = 'catalog'
             paths = list(map(Path, payload['paths']))
@@ -858,12 +956,48 @@ class NavigationDownloads:
             self.catalog.load(paths[0], catalog=paths)
         else:
             self.phase = None
+            self.jump_target = None
             if payload['errors']:
                 self.window.statusBar().showMessage('Tile download failed. See terminal for details.', 7000)
             else:
                 self.window.update_tile_status()
 
     def offer(self, results):
+        if self.jump_target is not None:
+            target = self.jump_target
+            position = (target['lon'], target['lat'])
+            opened = {tile['info']['name'] for tile in self.request_scene.values()}
+            tiles = covering_tiles(results, position, self.query, opened, frozenset())
+            if not tiles:
+                self.phase = None
+                self.jump_target = None
+                self.window.show_toast('No downloadable tile covers this location.')
+                return
+            self.phase = 'prompt'
+            noun = 'tile' if len(tiles) == 1 else 'tiles'
+            if target['distance_km'] is None:
+                message = f"{target['label']} is outside the currently downloaded tiles. Download {noun}?"
+            else:
+                distance_text = format_distance_km(target['distance_km'])
+                message = (
+                    f"{target['label']} is outside the currently downloaded tiles "
+                    f"by {distance_text}. Download {noun}?"
+                )
+            selected = self.confirm(tiles, message=message)
+            if not self.current_scene():
+                self.phase = None
+                self.jump_target = None
+                return
+            if not selected:
+                self.phase = None
+                self.jump_target = None
+                self.window.update_tile_status()
+                return
+            directory = str(self.window.tile_directories[0])
+            self.phase = 'download'
+            self.window.statusBar().showMessage(f'Downloading {len(selected):,} tiles…')
+            self.run('download', directory, *(json.dumps(tile) for tile in selected))
+            return
         eye = self.uncovered_position()
         position = self.window.georef.lonlat(eye) if eye is not None else None
         if position is None:
@@ -895,10 +1029,14 @@ class NavigationDownloads:
         self.window.statusBar().showMessage(f'Downloading {len(selected):,} tiles…')
         self.run('download', directory, *(json.dumps(tile) for tile in selected))
 
-    def confirm(self, tiles):
+    def confirm(self, tiles, message=None):
         prompt = QDialog(self.window)
         prompt.setWindowTitle('Download tile?' if len(tiles) == 1 else 'Download tiles?')
         layout = QVBoxLayout(prompt)
+        if message:
+            info = QLabel(message)
+            info.setWordWrap(True)
+            layout.addWidget(info)
         layout.addWidget(QLabel(PROVIDERS[self.provider].label))
         table = QTableWidget(len(tiles), 2)
         table.setHorizontalHeaderLabels(['Tile', 'Size'])
@@ -938,7 +1076,8 @@ class NavigationDownloads:
         table.itemChanged.connect(update_confirmation)
         update_confirmation()
         yes.setFocus()
-        prompt.resize(650, 150 + min(len(tiles), 10) * table.verticalHeader().defaultSectionSize())
+        base_height = 180 if message else 150
+        prompt.resize(650, base_height + min(len(tiles), 10) * table.verticalHeader().defaultSectionSize())
         selected = checked_tiles() if prompt.exec() == QDialog.DialogCode.Accepted else []
         prompt.deleteLater()
         return selected
@@ -946,9 +1085,13 @@ class NavigationDownloads:
     def catalog_ready(self, payload):
         log_download_errors('checking downloaded tiles', payload['errors'])
         self.phase = None
+        target = self.jump_target
+        self.jump_target = None
         if self.current_scene():
             self.ignored.update(self.completed[entry['path']] for entry in payload['tiles'])
             self.window.append_local_tiles(payload['tiles'], self.download_errors + payload['errors'])
+            if target is not None:
+                self.window.jump_to_xy(target['xy'])
 
     def show_progress(self, message):
         if self.current_scene():
@@ -958,12 +1101,23 @@ class NavigationDownloads:
         phase = self.phase
         log_download_errors(f'{self.provider} {phase}', [message])
         self.phase = None
-        if self.current_scene():
-            summary = {
-                'search': 'Tile search failed.',
-                'catalog': 'Downloaded tiles could not be opened.',
-            }.get(phase, 'Tile download failed.')
-            self.window.statusBar().showMessage(f'{summary} See terminal for details.', 7000)
+        if not self.current_scene():
+            self.jump_target = self.pending_jump = None
+            return
+        if phase == 'search' and self.pending_jump is not None:
+            pending = self.pending_jump
+            self.pending_jump = None
+            self.lookup_jump(*pending)
+            return
+        was_jump = self.jump_target is not None
+        self.jump_target = None
+        summary = {
+            'search': 'Tile search failed.',
+            'catalog': 'Downloaded tiles could not be opened.',
+        }.get(phase, 'Tile download failed.')
+        self.window.statusBar().showMessage(f'{summary} See terminal for details.', 7000)
+        if was_jump:
+            self.window.show_toast(summary)
 
     def stop(self):
         self.timer.stop()
@@ -2813,6 +2967,9 @@ class TerrainWindow(QMainWindow):
         if self.jump_future is not None:
             self.jump_future.cancel()
             self.jump_future = None
+        if self.navigation_downloads is not None:
+            self.navigation_downloads.jump_target = None
+            self.navigation_downloads.pending_jump = None
 
     def reset_view_picks(self):
         for future in (self.future, self.center_future):
@@ -2835,11 +2992,22 @@ class TerrainWindow(QMainWindow):
             self.show_toast(self.georef.error or 'Tile has no usable horizontal CRS.')
             return
         xy = self.georef.local_xy(lon, lat)
-        view = self.viewport
-        paths = [] if xy is None else [path for path, tile in view.tiles.items() if tile_contains_xy(tile, xy)]
-        if not paths:
+        if xy is None:
             self.show_toast('Point is outside the point cloud.')
             return
+        if self.jump_to_xy(xy):
+            return
+        if self.navigation_downloads is None or not self.scene_crs or not self.scene_crs[0]:
+            self.show_toast('Point is outside the point cloud.')
+            return
+        distance_km = jump_distance_km(self.viewport.tiles, self.georef, lon, lat, xy)
+        self.navigation_downloads.lookup_jump(text.strip(), lon, lat, xy, distance_km)
+
+    def jump_to_xy(self, xy):
+        view = self.viewport
+        paths = [path for path, tile in view.tiles.items() if tile_contains_xy(tile, xy)]
+        if not paths:
+            return False
 
         path = min(paths, key=lambda path: np.linalg.norm(xy - view.tiles[path]['shift'][:2]))
         payload = view.tile_payload(path)
@@ -2851,6 +3019,7 @@ class TerrainWindow(QMainWindow):
             self.jump_waiting = path, xy
             view.failed_tiles.discard(path)
             self.load_next_neighbor()
+        return True
 
     def start_jump(self, path, xy, picker):
         view = self.viewport
